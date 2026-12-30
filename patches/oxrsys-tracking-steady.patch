@@ -1,0 +1,244 @@
+diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
+index fc05c09..84f483d 100644
+--- a/runtime/oxrsys-runtime.toml
++++ b/runtime/oxrsys-runtime.toml
+@@ -137,6 +137,10 @@ abr_mode = "bitrate"
+ # many times per second, 0 only with its frames. Needs USB and a headset app that supports it.
+ input_rate = "auto"
+ 
++# How much of a controller's motion is predicted, 0.0 to 1.0. Less is calmer and lags more. It has no
++# effect with input_rate = 0.
++prediction_strength = 1.0
++
+ # Enable headset passthrough as a runtime feature.
+ passthrough_enabled = false
+ 
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index eddc92b..2fb77cc 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -627,6 +627,15 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.abrMode = value;
+             }
+         }
++        else if (key == "prediction_strength")
++        {
++            float val;
++            if (ParseFloat(value, val) && val >= 0.0f && val <= 1.0f)
++            {
++                known = true;
++                values.predictionStrength = val;
++            }
++        }
+         else if (key == "input_rate")
+         {
+             int val;
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 7102af2..7ca0f46 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -60,6 +60,7 @@ struct ConfigValues
+     std::string clientReprojectionMode = "pose"; // "off", "pose", "pose_warp"
+     std::string controllerSampleTime = "display"; // "display", "current"
+     std::string frameTiming = "headset"; // "headset", "mac"
++    float predictionStrength = 1.0f; // 0 to 1, with inputRateHz only
+     int inputRateHz = -1; // "auto" as -1, 0 with the frames only, otherwise fixed
+     std::string abrMode = "bitrate"; // "off", "bitrate", "full"
+     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
+diff --git a/runtime/src/ControllerHistory.cpp b/runtime/src/ControllerHistory.cpp
+index 9720473..5e871fc 100644
+--- a/runtime/src/ControllerHistory.cpp
++++ b/runtime/src/ControllerHistory.cpp
+@@ -16,7 +16,12 @@ namespace
+ constexpr int64_t kMs = 1'000'000;
+ constexpr int64_t kKeepNs = 150 * kMs;
+ constexpr int64_t kStaleNs = 30 * kMs;
+-constexpr int64_t kFitNs = 40 * kMs;
++constexpr int64_t kLinearFitNs = 40 * kMs;
++constexpr int64_t kAngularFitNs = 20 * kMs;
++// Wrists turn back faster than the horizon, and an aim ray magnifies every overshoot. So rotation gets
++// no acceleration, a little less lead, and none while it is as slow as a hand that holds still.
++constexpr float kAngularLead = 0.8f;
++constexpr float kRestRadiansPerSecond = 0.5f;
+ constexpr int64_t kReportNs = 10'000 * kMs;
+ constexpr size_t kMinFitSamples = 6;
+ 
+@@ -76,10 +81,10 @@ Line Fit(const std::vector<float>& times, const std::vector<glm::vec3>& values)
+ }
+ 
+ // The mean velocity until the horizon. The change is limited, as it is less certain than the velocity.
+-glm::vec3 MeanVelocity(const Line& line, float horizonSeconds, float allowance)
++glm::vec3 MeanVelocity(const Line& line, float horizonSeconds)
+ {
+     glm::vec3 change = line.slope * horizonSeconds * 0.5f;
+-    const float limit = glm::length(line.value) + allowance;
++    const float limit = glm::length(line.value) + 1.0f;
+     const float size = glm::length(change);
+     if (size > limit)
+     {
+@@ -106,6 +111,12 @@ ControllerHistory::~ControllerHistory()
+     }
+ }
+ 
++void ControllerHistory::SetStrength(float strength)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    strength_ = strength;
++}
++
+ void ControllerHistory::Clear()
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -218,27 +229,32 @@ std::optional<ControllerHistory::Latest> ControllerHistory::Find(int hand, int64
+         static_cast<float>(TargetNs(nowNs, horizonNs) - newest.timeNs) / 1.0e9f, 0.0f, 0.1f);
+ 
+     std::vector<float> times;
++    std::vector<float> angularTimes;
+     std::vector<glm::vec3> linear;
+     std::vector<glm::vec3> angular;
+     for (auto it = samples.rbegin(); it != samples.rend(); ++it)
+     {
+         const int64_t age = newest.timeNs - it->timeNs;
+-        if (age > kFitNs || (it->flags & CONTROLLER_SAMPLE_VELOCITY_VALID) == 0)
++        if (age > kLinearFitNs || (it->flags & CONTROLLER_SAMPLE_VELOCITY_VALID) == 0)
+         {
+             break;
+         }
+         times.push_back(static_cast<float>(-age) / 1.0e9f);
+         linear.push_back(Vec(it->pose.linearVelocity));
+-        angular.push_back(Vec(it->pose.angularVelocity));
+-    }
+-    if (times.size() >= kMinFitSamples)
+-    {
+-        latest.motion = Motion{MeanVelocity(Fit(times, linear), latest.horizonSeconds, 1.0f),
+-                               MeanVelocity(Fit(times, angular), latest.horizonSeconds, 8.0f)};
++        if (age <= kAngularFitNs)
++        {
++            angularTimes.push_back(times.back());
++            angular.push_back(Vec(it->pose.angularVelocity));
++        }
+     }
+-    else if (!times.empty())
++    if (!times.empty())
+     {
+-        latest.motion = Motion{linear.front(), angular.front()};
++        const glm::vec3 move = times.size() >= kMinFitSamples
++            ? MeanVelocity(Fit(times, linear), latest.horizonSeconds)
++            : linear.front();
++        const glm::vec3 turn = angular.size() >= kMinFitSamples ? Fit(angularTimes, angular).value : angular.front();
++        const float turning = glm::smoothstep(0.0f, kRestRadiansPerSecond, glm::length(turn));
++        latest.motion = Motion{move * strength_, turn * (strength_ * kAngularLead * turning)};
+     }
+     return latest;
+ }
+diff --git a/runtime/src/ControllerHistory.h b/runtime/src/ControllerHistory.h
+index 3cb7f3c..7b0c4f8 100644
+--- a/runtime/src/ControllerHistory.h
++++ b/runtime/src/ControllerHistory.h
+@@ -31,7 +31,7 @@ class ControllerHistory
+         oxr::protocol::ControllerSampleHand hand;
+         bool aimValid = false;
+         float horizonSeconds = 0; // from the sample to the time predicted for
+-        std::optional<Motion> motion; // mean velocity over that horizon
++        std::optional<Motion> motion; // the velocity to predict with over that horizon
+     };
+ 
+     ControllerHistory();
+@@ -39,6 +39,7 @@ class ControllerHistory
+     ControllerHistory(const ControllerHistory&) = delete;
+     ControllerHistory& operator=(const ControllerHistory&) = delete;
+ 
++    void SetStrength(float strength); // 0 to 1, how much of the motion to predict
+     void Clear();
+     void Add(const oxr::protocol::ControllerSample& sample, int64_t receiveTimeNs);
+     // The packet of a headset frame, for the clocks and to compare its age.
+@@ -108,6 +109,7 @@ class ControllerHistory
+     uint32_t updateRateHz_ = 0;
+     uint32_t fixedRateHz_ = 0;
+ 
++    float strength_ = 1.0f;
+     int64_t frameSampleNs_ = 0;
+     int64_t displayLeadNs_ = 0;
+ 
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 649798b..d6c0e99 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -2980,6 +2980,7 @@ void StreamingServer::UpdatePredictionHorizon()
+     float horizonMs = serverPipelineLatencyMs_.load() + clientPipelineLatencyMs_.load();
+     horizonMs = std::clamp(horizonMs, 0.0f, 80.0f);
+     trackingReceiver_->SetPredictionHorizonMs(horizonMs);
++    trackingReceiver_->SetPredictionStrength(Config::Get().GetValues().predictionStrength);
+ }
+ 
+ void StreamingServer::CheckClientLiveness(int64_t nowNs)
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index a5fff7d..c8a2b93 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -59,6 +59,7 @@ class TrackingReceiver
+     void SetClientAddress(uint32_t address) { clientAddress_.store(address); }
+ 
+     void SetPredictionHorizonMs(float predictionHorizonMs);
++    void SetPredictionStrength(float strength) { controllerHistory_.SetStrength(strength); }
+     float GetPredictionHorizonMs() const { return predictionHorizonMs_.load(); }
+ 
+     // The headset's display rate. The client stamps each packet with its frame's display time, so
+diff --git a/tests/TestConfig.cpp b/tests/TestConfig.cpp
+index 42c41ff..3ba51d2 100644
+--- a/tests/TestConfig.cpp
++++ b/tests/TestConfig.cpp
+@@ -496,6 +496,14 @@ TEST_CASE("Config parser reads frame_timing", "[config]")
+     CHECK(ParseConfigToml(invalid).frameTiming == "headset");
+ }
+ 
++TEST_CASE("Config parser reads prediction_strength", "[config]")
++{
++    std::istringstream input("[streaming]\nprediction_strength = 0.5\n");
++    CHECK(ParseConfigToml(input).predictionStrength == 0.5f);
++    std::istringstream invalid("[streaming]\nprediction_strength = 2.0\n");
++    CHECK(ParseConfigToml(invalid).predictionStrength == 1.0f);
++}
++
+ TEST_CASE("Config parser reads input_rate", "[config]")
+ {
+     std::istringstream input("[streaming]\ninput_rate = 500\n");
+diff --git a/tests/TestControllerHistory.cpp b/tests/TestControllerHistory.cpp
+index ed073f4..0fa4a48 100644
+--- a/tests/TestControllerHistory.cpp
++++ b/tests/TestControllerHistory.cpp
+@@ -59,6 +59,34 @@ TEST_CASE("ControllerHistory predicts a swinging hand", "[tracking]")
+     CHECK_FALSE(history.Find(1, 3'000 * kMs + kOffset, 0));
+ }
+ 
++TEST_CASE("ControllerHistory does not throw the aim ray around", "[tracking]")
++{
++    // A wrist shaking at 3 Hz: predicted with acceleration, it would turn far beyond the real swing.
++    ControllerHistory history;
++    const auto speed = [](int64_t t) { return 6.0f * std::cos(18.85f * float(t) / 1.0e9f); };
++    float furthest = 0;
++    for (int64_t time = 1'000 * kMs; time < 2'000 * kMs; time += 2 * kMs)
++    {
++        ControllerSample sample = LeftSample(time);
++        const float angle = 6.0f / 18.85f * std::sin(18.85f * float(time) / 1.0e9f);
++        sample.hands[0].angularVelocity[1] = speed(time);
++        history.Add(sample, time + kOffset);
++        const auto latest = history.Find(0, time + kOffset, 40 * kMs);
++        REQUIRE(latest);
++        furthest = std::max(furthest, std::abs(angle + latest->motion->angular.y * latest->horizonSeconds));
++    }
++    CHECK(furthest < 6.0f / 18.85f * 1.25f);
++
++    // Held still, small tremor is not predicted.
++    ControllerSample resting = LeftSample(3'000 * kMs);
++    resting.hands[0].angularVelocity[1] = 0.05f;
++    history.Add(resting, 3'000 * kMs + kOffset);
++    CHECK(history.Find(0, 3'000 * kMs + kOffset, 40 * kMs)->motion->angular.y < 0.005f);
++
++    history.SetStrength(0);
++    CHECK(glm::length(history.Find(0, 3'000 * kMs + kOffset, 40 * kMs)->motion->linear) == 0.0f);
++}
++
+ TEST_CASE("ControllerHistory matches the clocks by the fastest transfers", "[tracking]")
+ {
+     ControllerHistory history;

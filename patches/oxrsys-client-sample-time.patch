@@ -1,0 +1,218 @@
+diff --git a/clients/android-vr/app/build.gradle.kts b/clients/android-vr/app/build.gradle.kts
+index 6d547a0..144943b 100644
+--- a/clients/android-vr/app/build.gradle.kts
++++ b/clients/android-vr/app/build.gradle.kts
+@@ -44,7 +44,7 @@ android {
+     }
+ 
+     defaultConfig {
+-        applicationId = "net.demonixis.oxrsys.android"
++        applicationId = "app.xazi.goingraw"
+         minSdk = 29          // Quest 1 minimum
+         targetSdk = 32       // Meta recommends targetSdk 32 for Quest
+         versionCode = oxrsysBuild
+diff --git a/clients/android-vr/app/src/main/cpp/CMakeLists.txt b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+index 195a2fc..d029572 100644
+--- a/clients/android-vr/app/src/main/cpp/CMakeLists.txt
++++ b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+@@ -102,6 +102,7 @@ endif()
+ target_compile_definitions(oxrsys_android PRIVATE
+     XR_USE_PLATFORM_ANDROID
+     XR_USE_GRAPHICS_API_OPENGL_ES
++    XR_USE_TIMESPEC
+     OXRSYS_BUILD=${OXRSYS_BUILD}
+     OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ=${OXRSYS_PREFERRED_DISPLAY_REFRESH_RATE_HZ}
+     OXRSYS_ANDROID_STABLE_RELEASE=$<IF:$<BOOL:${OXRSYS_ANDROID_STABLE_RELEASE}>,1,0>
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index a23ea48..48f59bf 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -1145,6 +1145,8 @@ bool XrApp::CreateInstance(struct android_app* app)
+         hasExtension(XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME);
+     const bool picoControllerInteractionAvailable =
+         hasExtension(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
++    const bool convertTimespecTimeAvailable =
++        hasExtension(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
+ 
+     std::vector<const char*> extensions = {
+         XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,
+@@ -1185,6 +1187,10 @@ bool XrApp::CreateInstance(struct android_app* app)
+     {
+         extensions.push_back(XR_BD_CONTROLLER_INTERACTION_EXTENSION_NAME);
+     }
++    if (convertTimespecTimeAvailable)
++    {
++        extensions.push_back(XR_KHR_CONVERT_TIMESPEC_TIME_EXTENSION_NAME);
++    }
+     LOGI("Enabled OpenXR extensions: %s", JoinExtensionNames(extensions).c_str());
+ 
+     XrInstanceCreateInfo createInfo = {XR_TYPE_INSTANCE_CREATE_INFO};
+@@ -1258,6 +1264,12 @@ bool XrApp::CreateInstance(struct android_app* app)
+              handTrackingSupported_ ? 1 : 0);
+     }
+ 
++    if (convertTimespecTimeAvailable)
++    {
++        xrGetInstanceProcAddr(instance_, "xrConvertTimespecTimeToTimeKHR",
++                              reinterpret_cast<PFN_xrVoidFunction*>(&xrConvertTimespecTimeToTimeKHR_));
++    }
++
+     if (foveationAvailable_ && foveationConfigurationAvailable_ && swapchainUpdateAvailable_)
+     {
+         xrGetInstanceProcAddr(instance_, "xrCreateFoveationProfileFB",
+@@ -2313,6 +2325,7 @@ void XrApp::ResetConnection(const char* reason)
+     serverFoveationEyeCentered_ = false;
+     clientUpscalingEnabled_ = false;
+     serverMixedRealityPassthroughEnabled_ = false;
++    serverCurrentTimeControllers_ = false;
+     hasObservedProtocolAlphaFrame_ = false;
+     loggedTransparentClearFallback_ = false;
+     clientReprojectionMode_ = protocol::ClientReprojectionMode::Pose;
+@@ -2646,6 +2659,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+         server.foveatedEncodingPreset != protocol::FoveationPreset::Off;
+     serverFoveationEyeCentered_ =
+         (server.serverFeatures & protocol::SERVER_FEATURE_FOVEATION_EYE_CENTER) != 0;
++    serverCurrentTimeControllers_ =
++        (server.serverFeatures & protocol::SERVER_FEATURE_CURRENT_TIME_CONTROLLERS) != 0;
+     clientUpscalingEnabled_ =
+         (server.serverFeatures & protocol::SERVER_FEATURE_CLIENT_UPSCALING) != 0 &&
+         server.clientUpscalingMode != protocol::ClientUpscalingMode::Off;
+@@ -2756,7 +2771,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+         foveationEyeHeightRatio_ = 1.0f;
+     }
+ 
+-    LOGI("Server stream options: features=0x%x ffe=%d ffr=%s(%u) upscaling=%d reprojection=%s passthrough=%d spatialPort=%u activeRatio=%.4fx%.4f",
++    LOGI("Server stream options: features=0x%x ffe=%d ffr=%s(%u) upscaling=%d reprojection=%s passthrough=%d currentTimeControllers=%d spatialPort=%u activeRatio=%.4fx%.4f",
+          server.serverFeatures,
+          serverFoveatedEncodingEnabled_ ? 1 : 0,
+          clientFoveationOverride ? "override" : "auto",
+@@ -2764,6 +2779,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+          clientUpscalingEnabled_ ? 1 : 0,
+          ReprojectionModeName(clientReprojectionMode_),
+          serverMixedRealityPassthroughEnabled_ ? 1 : 0,
++         serverCurrentTimeControllers_ ? 1 : 0,
+          serverSpatialPort_,
+          foveationEyeWidthRatio_,
+          foveationEyeHeightRatio_);
+@@ -2896,6 +2912,10 @@ void XrApp::SendClientConnect(const char* serverIp)
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CLIENT_FOVEATION;
+     }
++    if (xrConvertTimespecTimeToTimeKHR_ != nullptr)
++    {
++        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CURRENT_TIME_CONTROLLERS;
++    }
+     if (CanUseShellPassthrough())
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH |
+@@ -5054,6 +5074,22 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
+     packet.eyeFov[2] = views_[0].fov.angleUp;
+     packet.eyeFov[3] = views_[0].fov.angleDown;
+ 
++    // One sample time for both hands and both controllers; the head stays at the display time.
++    XrTime sampleTime = predictedDisplayTime;
++    if (serverCurrentTimeControllers_ && xrConvertTimespecTimeToTimeKHR_ != nullptr)
++    {
++        timespec now = {};
++        XrTime nowTime = 0;
++        if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
++            XR_SUCCEEDED(xrConvertTimespecTimeToTimeKHR_(instance_, &now, &nowTime)))
++        {
++            sampleTime = std::min(nowTime, predictedDisplayTime);
++            packet.controllerSampleLeadMs =
++                static_cast<float>(predictedDisplayTime - sampleTime) * 1e-6f;
++            packet.trackingFlags |= protocol::TRACKING_FLAG_CONTROLLER_SAMPLE_LEAD_VALID;
++        }
++    }
++
+     // Hand tracking joints
+     if (xrLocateHandJointsEXT_ != nullptr)
+     {
+@@ -5079,7 +5115,7 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
+ 
+             XrHandJointsLocateInfoEXT locateInfo = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
+             locateInfo.baseSpace = appSpace_;
+-            locateInfo.time = predictedDisplayTime;
++            locateInfo.time = sampleTime;
+ 
+             XrResult locateResult =
+                 xrLocateHandJointsEXT_(handTrackers_[hand], &locateInfo, &locations);
+@@ -5304,7 +5340,7 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
+             XrSpaceLocation loc = {XR_TYPE_SPACE_LOCATION};
+             loc.next = &velocity;
+             XrResult locResult = xrLocateSpace(gripSpaces_[hand], appSpace_,
+-                                                predictedDisplayTime, &loc);
++                                                sampleTime, &loc);
+             XrResult aimPoseStateResult = XR_ERROR_HANDLE_INVALID;
+             const bool aimPoseActionActive =
+                 readPoseActionActive(aimPoseAction_, hand, &aimPoseStateResult);
+@@ -5315,7 +5351,7 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
+             if (aimSpaces_[hand] != XR_NULL_HANDLE)
+             {
+                 aimLocResult = xrLocateSpace(aimSpaces_[hand], appSpace_,
+-                                             predictedDisplayTime, &aimLoc);
++                                             sampleTime, &aimLoc);
+             }
+ 
+             const bool controllerActive =
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index afbe0b1..9dee059 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -10,13 +10,16 @@
+ #include <EGL/eglext.h>
+ #include <GLES3/gl3.h>
+ #include <GLES2/gl2ext.h>
++#include <jni.h>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <time.h>
+ #include <vector>
+ 
+ #include <openxr/openxr.h>
++#include <openxr/openxr_platform.h>
+ 
+ #include "NetworkReceiver.h"
+ #include "QuestPassthroughAlphaPolicy.h"
+@@ -163,6 +166,7 @@ class XrApp
+     PFN_xrDestroyHandTrackerEXT xrDestroyHandTrackerEXT_ = nullptr;
+     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
+     XrHandTrackerEXT handTrackers_[2] = {};
++    PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
+     bool foveationAvailable_ = false;
+     bool passthroughExtensionAvailable_ = false;
+     bool passthroughSupported_ = false;
+@@ -326,6 +330,7 @@ class XrApp
+     bool serverFoveatedEncodingEnabled_ = false;
+     bool clientUpscalingEnabled_ = false;
+     bool serverMixedRealityPassthroughEnabled_ = false;
++    std::atomic<bool> serverCurrentTimeControllers_{false};  // Set by discovery, read by render
+     bool hasObservedProtocolAlphaFrame_ = false;
+     bool loggedTransparentClearFallback_ = false;
+     float foveationCenterSizeX_ = 1.0f;
+diff --git a/clients/android-vr/app/src/main/java/com/oculus/NativeActivity.java b/clients/android-vr/app/src/main/java/com/oculus/NativeActivity.java
+index 633af11..9539cd6 100644
+--- a/clients/android-vr/app/src/main/java/com/oculus/NativeActivity.java
++++ b/clients/android-vr/app/src/main/java/com/oculus/NativeActivity.java
+@@ -30,7 +30,7 @@ import java.util.HashMap;
+ public class NativeActivity extends android.app.NativeActivity
+ {
+     private static final String TAG = "OXRSys-NativeActivity";
+-    private static final String ACTION_USB_PERMISSION = "net.demonixis.oxrsys.android.USB_PERMISSION";
++    private static final String ACTION_USB_PERMISSION = "app.xazi.goingraw.USB_PERMISSION";
+     // OXRSys Home's fixed headset address on the USB network link (UsbNetworkLink.h).
+     private static final String USB_NETWORK_HEADSET_ADDRESS = "192.168.42.2";
+ 
+diff --git a/clients/android-vr/app/src/main/res/values/strings.xml b/clients/android-vr/app/src/main/res/values/strings.xml
+index e360e2b..33f29f4 100644
+--- a/clients/android-vr/app/src/main/res/values/strings.xml
++++ b/clients/android-vr/app/src/main/res/values/strings.xml
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
+ <!-- SPDX-License-Identifier: MPL-2.0 -->
+ <resources>
+-    <string name="app_name">OXRSys</string>
++    <string name="app_name">OXRSys goingraw</string>
+ </resources>

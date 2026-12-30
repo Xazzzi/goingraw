@@ -1,0 +1,128 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3ae9132..e1aa803 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -188,6 +188,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestPacketPacer.cpp
+     tests/TestStreamingReconfigure.cpp
+     tests/TestFramePhaseLock.cpp
++    tests/TestFrameSizes.cpp
+     tests/TestSnapshotLeasePool.cpp
+     tests/TestSnapshotWaitPolicy.cpp
+     tests/TestSwapchainCreateValidation.cpp
+diff --git a/runtime/src/FrameSizes.h b/runtime/src/FrameSizes.h
+new file mode 100644
+index 0000000..8f8a24b
+--- /dev/null
++++ b/runtime/src/FrameSizes.h
+@@ -0,0 +1,44 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <spdlog/fmt/fmt.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <string>
++
++namespace oxrsys
++{
++
++// Sizes of the encoded video frames: a line for every keyframe, about it and the frames since the last one.
++class FrameSizes
++{
++public:
++    std::string Add(size_t bytes, bool keyframe)
++    {
++        if (!keyframe)
++        {
++            ++frames_;
++            total_ += bytes;
++            largest_ = std::max(largest_, bytes);
++            return {};
++        }
++        const std::string report =
++            fmt::format("keyframe of {:.1f} KB after {} other frames of {:.1f} KB on average, {:.1f} KB at most",
++                        static_cast<double>(bytes) / 1000.0, frames_,
++                        static_cast<double>(total_) / 1000.0 / std::max(frames_, 1u),
++                        static_cast<double>(largest_) / 1000.0);
++        frames_ = 0;
++        total_ = largest_ = 0;
++        return report;
++    }
++
++private:
++    uint32_t frames_ = 0;
++    size_t total_ = 0;
++    size_t largest_ = 0;
++};
++
++} // namespace oxrsys
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index bfc3d1a..2969deb 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -3089,9 +3089,20 @@ void StreamingServer::QueueEncodedVideoFrame(EncodedVideoFrame frame)
+     {
+         return;
+     }
++    size_t bytes = 0;
++    bool keyframe = false;
++    for (const EncodedNalUnit& nal : frame.nals)
++    {
++        bytes += nal.tcpPayload.size();
++        keyframe = keyframe || nal.isKeyframe;
++    }
+ 
+     {
+         std::lock_guard<std::mutex> lock(videoSendMutex_);
++        if (const std::string report = frameSizes_.Add(bytes, keyframe); !report.empty())
++        {
++            spdlog::info("StreamingServer: {}", report);
++        }
+         while (videoSendQueue_.size() >= MaxVideoSendQueueFrames)
+         {
+             auto droppable = std::find_if(
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index ee14071..bf8734c 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -22,6 +22,7 @@
+ #include "RuntimeSockets.h"
+ #include "GraphicsTypes.h"
+ #include "FramePhaseLock.h"
++#include "FrameSizes.h"
+ #include "StreamingAbr.h"
+ #include "StreamingFoveationSnapshot.h"
+ #include "StreamingFrameQueue.h"
+@@ -331,6 +332,7 @@ class StreamingServer
+     std::atomic<float> videoPacingKeyframeWindowMsForLog_{0.0f};
+     uint32_t videoPacingConfigAge_ = 0;
+     std::mutex videoSendMutex_;
++    oxrsys::FrameSizes frameSizes_; // guarded by videoSendMutex_
+     std::condition_variable videoSendCv_;
+     std::deque<EncodedVideoFrame> videoSendQueue_;
+     static constexpr size_t MaxVideoSendQueueFrames = 2;
+diff --git a/tests/TestFrameSizes.cpp b/tests/TestFrameSizes.cpp
+new file mode 100644
+index 0000000..f4cb545
+--- /dev/null
++++ b/tests/TestFrameSizes.cpp
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "FrameSizes.h"
++
++TEST_CASE("FrameSizes reports each keyframe and the frames before it", "[streaming]")
++{
++    oxrsys::FrameSizes sizes;
++    CHECK(sizes.Add(100'000, true) == "keyframe of 100.0 KB after 0 other frames of 0.0 KB on average, 0.0 KB at most");
++    CHECK(sizes.Add(20'000, false).empty());
++    CHECK(sizes.Add(40'000, false).empty());
++    CHECK(sizes.Add(90'000, true) == "keyframe of 90.0 KB after 2 other frames of 30.0 KB on average, 40.0 KB at most");
++    CHECK(sizes.Add(90'000, true) == "keyframe of 90.0 KB after 0 other frames of 0.0 KB on average, 0.0 KB at most");
++}

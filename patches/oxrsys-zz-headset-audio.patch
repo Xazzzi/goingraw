@@ -1,0 +1,566 @@
+diff --git a/clients/android-vr/app/src/main/cpp/AudioPlayer.cpp b/clients/android-vr/app/src/main/cpp/AudioPlayer.cpp
+new file mode 100644
+index 0000000..27b18c5
+--- /dev/null
++++ b/clients/android-vr/app/src/main/cpp/AudioPlayer.cpp
+@@ -0,0 +1,101 @@
++#include "AudioPlayer.h"
++
++#include <android/log.h>
++
++#include <algorithm>
++
++void AudioPlayer::Push(const oxr::protocol::AudioChunk& chunk)
++{
++    if (failed_.exchange(false))
++        Close();
++    if (chunk.sampleRateHz != rate_ || !stream_)
++    {
++        Close();
++        if (!Open(chunk.sampleRateHz))
++            return;
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    for (uint32_t i = 0; i < chunk.frames; ++i)
++    {
++        const size_t at = (head_ + count_) % kCapacity;
++        ring_[at * 2] = chunk.samples[i * 2];
++        ring_[at * 2 + 1] = chunk.samples[i * 2 + 1];
++        if (count_ < kCapacity)
++            ++count_;
++        else
++            head_ = (head_ + 1) % kCapacity;
++    }
++    if (count_ > kLatest)
++    {
++        head_ = (head_ + count_ - kPrime) % kCapacity;
++        count_ = kPrime;
++    }
++}
++
++aaudio_data_callback_result_t AudioPlayer::Pull(AAudioStream*, void* self, void* out, int32_t frames)
++{
++    AudioPlayer& player = *static_cast<AudioPlayer*>(self);
++    int16_t* samples = static_cast<int16_t*>(out);
++    std::fill_n(samples, frames * 2, 0);
++    std::lock_guard<std::mutex> lock(player.mutex_);
++    if (!player.primed_ && player.count_ < kPrime)
++        return AAUDIO_CALLBACK_RESULT_CONTINUE;
++    const size_t taken = std::min<size_t>(player.count_, frames);
++    for (size_t i = 0; i < taken; ++i)
++    {
++        samples[i * 2] = player.ring_[player.head_ * 2];
++        samples[i * 2 + 1] = player.ring_[player.head_ * 2 + 1];
++        player.head_ = (player.head_ + 1) % kCapacity;
++    }
++    player.count_ -= taken;
++    player.primed_ = player.count_ > 0;
++    return AAUDIO_CALLBACK_RESULT_CONTINUE;
++}
++
++void AudioPlayer::Failed(AAudioStream*, void* self, aaudio_result_t)
++{
++    // the stream is reopened by the next chunk; it may not be closed here
++    static_cast<AudioPlayer*>(self)->failed_.store(true);
++}
++
++bool AudioPlayer::Open(uint32_t rate)
++{
++    AAudioStreamBuilder* builder = nullptr;
++    if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK)
++        return false;
++    AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
++    AAudioStreamBuilder_setChannelCount(builder, 2);
++    AAudioStreamBuilder_setSampleRate(builder, static_cast<int32_t>(rate));
++    AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
++    AAudioStreamBuilder_setDataCallback(builder, Pull, this);
++    AAudioStreamBuilder_setErrorCallback(builder, Failed, this);
++    const aaudio_result_t opened = AAudioStreamBuilder_openStream(builder, &stream_);
++    AAudioStreamBuilder_delete(builder);
++    if (opened != AAUDIO_OK || AAudioStream_requestStart(stream_) != AAUDIO_OK)
++    {
++        __android_log_print(ANDROID_LOG_WARN, "OXRSys", "no audio output at %u Hz", rate);
++        Close();
++        return false;
++    }
++    rate_ = rate;
++    return true;
++}
++
++void AudioPlayer::Close()
++{
++    if (stream_)
++    {
++        AAudioStream_requestStop(stream_);
++        AAudioStream_close(stream_);
++        stream_ = nullptr;
++    }
++    std::lock_guard<std::mutex> lock(mutex_);
++    head_ = count_ = 0;
++    primed_ = false;
++}
++
++void AudioPlayer::Stop()
++{
++    Close();
++    rate_ = 0;
++}
+diff --git a/clients/android-vr/app/src/main/cpp/AudioPlayer.h b/clients/android-vr/app/src/main/cpp/AudioPlayer.h
+new file mode 100644
+index 0000000..71c336a
+--- /dev/null
++++ b/clients/android-vr/app/src/main/cpp/AudioPlayer.h
+@@ -0,0 +1,36 @@
++// goingraw: plays the app's sound that the Mac sends.
++#pragma once
++#include "Protocol.h"
++
++#include <aaudio/AAudio.h>
++
++#include <array>
++#include <atomic>
++#include <mutex>
++
++class AudioPlayer
++{
++public:
++    ~AudioPlayer() { Stop(); }
++    void Push(const oxr::protocol::AudioChunk& chunk);
++    void Stop();
++
++private:
++    static aaudio_data_callback_result_t Pull(AAudioStream*, void* self, void* out, int32_t frames);
++    static void Failed(AAudioStream*, void* self, aaudio_result_t error);
++    bool Open(uint32_t rate);
++    void Close();
++
++    static constexpr size_t kCapacity = 8192; // frames
++    static constexpr size_t kLatest = 2880;   // what waits beyond this is dropped
++    static constexpr size_t kPrime = 720;     // gathered before playing after a gap
++
++    AAudioStream* stream_ = nullptr;
++    uint32_t rate_ = 0;
++    std::atomic_bool failed_{false};
++
++    std::mutex mutex_;
++    std::array<int16_t, kCapacity * 2> ring_ = {};
++    size_t head_ = 0, count_ = 0;
++    bool primed_ = false;
++};
+diff --git a/clients/android-vr/app/src/main/cpp/CMakeLists.txt b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+index d8f3f7d..cb0a73c 100644
+--- a/clients/android-vr/app/src/main/cpp/CMakeLists.txt
++++ b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+@@ -67,6 +67,7 @@ add_library(oxrsys_android SHARED
+     TrackingSender.cpp
+     InputProbe.cpp
+     UsbNetworkLink.cpp
++    AudioPlayer.cpp
+ )
+ 
+ target_include_directories(oxrsys_android PRIVATE
+@@ -84,6 +85,7 @@ target_link_libraries(oxrsys_android PRIVATE
+     EGL
+     GLESv3
+     openxr_loader
++    aaudio
+ )
+ 
+ if(OXRSYS_ANDROID_STABLE_RELEASE)
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index 74dc6c6..8a983d2 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -2951,6 +2951,7 @@ void XrApp::SendClientConnect(const char* serverIp)
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH |
+             protocol::CLIENT_CAPABILITY_MIXED_REALITY_ALPHA;
+     }
++    connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_AUDIO_OUTPUT;
+     connect.audioSampleRateHz = 48000;
+     strncpy(connect.deviceName, headsetSystemName_, sizeof(connect.deviceName) - 1);
+     connect.deviceName[sizeof(connect.deviceName) - 1] = '\0';
+@@ -3016,6 +3017,7 @@ void XrApp::StopControlReceiver()
+         else
+         {
+             controlReceiveThread_.join();
++            audioPlayer_.Stop();
+         }
+     }
+ }
+@@ -3023,7 +3025,7 @@ void XrApp::StopControlReceiver()
+ void XrApp::ControlReceiveThreadMain()
+ {
+     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+-    uint8_t buffer[512] = {};
++    uint8_t buffer[1500] = {};
+ 
+     while (controlReceiveRunning_.load())
+     {
+@@ -3086,6 +3088,17 @@ void XrApp::HandleControlPayload(const uint8_t* data, size_t size)
+         memcpy(&update, data, sizeof(update));
+         HandleStreamConfigUpdate(update);
+     }
++    else if (type == protocol::ControlType::Audio)
++    {
++        protocol::AudioChunk chunk = {};
++        memcpy(&chunk, data, std::min(size, sizeof(chunk)));
++        const size_t header = sizeof(chunk) - sizeof(chunk.samples);
++        if (size >= header && chunk.frames <= protocol::AUDIO_CHUNK_FRAMES &&
++            size >= header + chunk.frames * 2 * sizeof(int16_t))
++        {
++            audioPlayer_.Push(chunk);
++        }
++    }
+     else if (type == protocol::ControlType::Haptics && size >= sizeof(protocol::HapticsCommand))
+     {
+         protocol::HapticsCommand command = {};
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index 65ba588..849fe21 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -2,6 +2,8 @@
+ 
+ #pragma once
+ 
++#include "AudioPlayer.h"
++
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -364,6 +366,7 @@ class XrApp
+     float decodedTexelWidth_ = 1.0f;
+     float decodedTexelHeight_ = 1.0f;
+     std::mutex pendingHapticsMutex_;
++    AudioPlayer audioPlayer_;
+     std::array<protocol::HapticsCommand, 2> pendingHaptics_ = {};
+     std::array<bool, 2> hasPendingHaptics_ = {};
+     std::mutex pendingStreamConfigMutex_;
+diff --git a/common/Protocol.h b/common/Protocol.h
+index dfe1bbf..170708c 100644
+--- a/common/Protocol.h
++++ b/common/Protocol.h
+@@ -448,6 +448,7 @@ enum class ControlType : uint8_t
+     NackRequest = 0x85,        // Client → Server: retransmit specific packets
+     StreamConfigUpdate = 0x86, // Server → Client: live encoded stream dimensions changed
+     StreamConfigAck = 0x87,    // Client → Server: decoder accepted/rejected the update
++    Audio = 0x90,      // Server → Client: AudioChunk (goingraw)
+ };
+ 
+ enum StreamConfigUpdateFlags : uint32_t
+@@ -504,6 +505,18 @@ struct HapticsCommand
+     float frequency;           // Hz, 0 = default
+ };
+ 
++// goingraw: the app's sound, sent as control payloads of 16 bit stereo.
++constexpr uint32_t AUDIO_CHUNK_FRAMES = 240;
++
++struct AudioChunk
++{
++    ControlType type = ControlType::Audio;
++    uint8_t reserved = 0;
++    uint16_t frames = 0;
++    uint32_t sampleRateHz = 48000;
++    int16_t samples[AUDIO_CHUNK_FRAMES * 2] = {};
++};
++
+ // NACK: request retransmission of specific missing packets within a frame.
+ // Bitmask covers up to 64 packets starting from packetIndexStart.
+ // For frames with >64 packets, multiple NackRequests can be sent.
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index d048dda..10e05e2 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -30,6 +30,7 @@ add_library(oxrsys_runtime SHARED
+     src/VideoEncoder.mm
+     src/OverlayCompositor.mm
+     src/EncoderHelperClient.mm
++    src/AudioSender.cpp
+     src/EncoderPathPolicy.cpp
+ )
+ 
+diff --git a/runtime/src/AudioSender.cpp b/runtime/src/AudioSender.cpp
+new file mode 100644
+index 0000000..559528f
+--- /dev/null
++++ b/runtime/src/AudioSender.cpp
+@@ -0,0 +1,48 @@
++#include "AudioSender.h"
++
++#include <algorithm>
++
++AudioSender::~AudioSender()
++{
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        stop_ = true;
++    }
++    ready_.notify_one();
++    thread_.join();
++}
++
++void AudioSender::Push(const float* stereo, uint32_t frames)
++{
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        for (uint32_t done = 0; done < frames;)
++        {
++            oxr::protocol::AudioChunk chunk = {};
++            chunk.frames = static_cast<uint16_t>(std::min(frames - done, oxr::protocol::AUDIO_CHUNK_FRAMES));
++            for (uint32_t i = 0; i < chunk.frames * 2u; ++i)
++                chunk.samples[i] = static_cast<int16_t>(std::clamp(stereo[done * 2 + i], -1.0f, 1.0f) * 32767.0f);
++            done += chunk.frames;
++            chunks_.push_back(chunk);
++        }
++        while (chunks_.size() > kWaiting)
++            chunks_.pop_front();
++    }
++    ready_.notify_one();
++}
++
++void AudioSender::Run()
++{
++    std::unique_lock<std::mutex> lock(mutex_);
++    while (true)
++    {
++        ready_.wait(lock, [this] { return stop_ || !chunks_.empty(); });
++        if (stop_)
++            return;
++        const oxr::protocol::AudioChunk chunk = chunks_.front();
++        chunks_.pop_front();
++        lock.unlock();
++        send_(chunk, sizeof(chunk) - sizeof(chunk.samples) + chunk.frames * 2 * sizeof(int16_t));
++        lock.lock();
++    }
++}
+diff --git a/runtime/src/AudioSender.h b/runtime/src/AudioSender.h
+new file mode 100644
+index 0000000..d6dff42
+--- /dev/null
++++ b/runtime/src/AudioSender.h
+@@ -0,0 +1,32 @@
++// goingraw: sends the app's sound to the headset from a thread of its own, so the app never waits.
++#pragma once
++#include "Protocol.h"
++
++#include <condition_variable>
++#include <deque>
++#include <functional>
++#include <mutex>
++#include <thread>
++
++class AudioSender
++{
++public:
++    using Send = std::function<void(const oxr::protocol::AudioChunk&, size_t bytes)>;
++
++    explicit AudioSender(Send send) : send_(std::move(send)), thread_([this] { Run(); }) {}
++    ~AudioSender();
++
++    // 48 kHz stereo floats.
++    void Push(const float* stereo, uint32_t frames);
++
++private:
++    static constexpr size_t kWaiting = 20; // chunks; older ones are dropped
++    void Run();
++
++    Send send_;
++    std::mutex mutex_;
++    std::condition_variable ready_;
++    std::deque<oxr::protocol::AudioChunk> chunks_;
++    bool stop_ = false;
++    std::thread thread_;
++};
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 6300138..eca57c6 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -67,7 +67,7 @@ struct ConfigValues
+     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
+     bool appAlphaBlendPassthrough = false; // Advertise OpenXR alpha blend for explicit MR apps
+     std::string occlusionMode = "off"; // "off", "scene_mesh", "environment_depth"
+-    bool headsetAudio = false;       // Stream server audio to the headset
++    bool headsetAudio = true;        // Stream server audio to a headset that asks
+ 
+     bool spatialEnabled = false;
+     bool spatialAnchors = false;
+diff --git a/runtime/src/EntryPoint.cpp b/runtime/src/EntryPoint.cpp
+index b969965..6d38350 100644
+--- a/runtime/src/EntryPoint.cpp
++++ b/runtime/src/EntryPoint.cpp
+@@ -9,6 +9,7 @@
+ #include <vulkan/vulkan_metal.h>
+ #endif
+ 
++#define OXRSYS_HEADSET_AUDIO_EXTENSION_NAME "XR_OXRSYS_headset_audio"
+ #include "Runtime.h"
+ #include "Instance.h"
+ #include "Session.h"
+@@ -255,6 +256,7 @@ static std::vector<ExtensionInfo> GetSupportedExtensionInfos()
+         {XR_EXT_HAND_INTERACTION_EXTENSION_NAME, XR_EXT_hand_interaction_SPEC_VERSION},
+         {XR_EXT_DEBUG_UTILS_EXTENSION_NAME, XR_EXT_debug_utils_SPEC_VERSION},
+         {VALVE_FRAME_CONTROLLER_EXTENSION_NAME, VALVE_FRAME_CONTROLLER_SPEC_VERSION},
++        {OXRSYS_HEADSET_AUDIO_EXTENSION_NAME, 1},
+ #ifdef XR_META_touch_controller_plus
+         {XR_META_TOUCH_CONTROLLER_PLUS_EXTENSION_NAME, XR_META_touch_controller_plus_SPEC_VERSION},
+ #endif
+@@ -298,6 +300,10 @@ static const char* ExtensionForFunctionName(const char* functionName)
+     {
+         return nullptr;
+     }
++    if (std::strcmp(functionName, "xrSubmitHeadsetAudioOXRSYS") == 0)
++    {
++        return OXRSYS_HEADSET_AUDIO_EXTENSION_NAME;
++    }
+ 
+     if (std::strcmp(functionName, "xrCreateHandTrackerEXT") == 0 ||
+         std::strcmp(functionName, "xrDestroyHandTrackerEXT") == 0 ||
+@@ -2650,6 +2656,23 @@ static void SendHapticsToHands(Session* sess, const ActionState* action, XrPath
+     }
+ }
+ 
++// goingraw: 48 kHz stereo floats for the headset; `taken` says whether one plays them.
++static XRAPI_ATTR XrResult XRAPI_CALL OxrSubmitHeadsetAudioOXRSYS(
++    XrSession session, const float* stereo, uint32_t frames, XrBool32* taken)
++{
++    auto* sess = GetSession(session);
++    if (sess == nullptr)
++    {
++        return XR_ERROR_HANDLE_INVALID;
++    }
++    if (stereo == nullptr || taken == nullptr)
++    {
++        return XR_ERROR_VALIDATION_FAILURE;
++    }
++    *taken = sess->SubmitAudio(stereo, frames) ? XR_TRUE : XR_FALSE;
++    return XR_SUCCESS;
++}
++
+ static XRAPI_ATTR XrResult XRAPI_CALL OxrApplyHapticFeedback(
+     XrSession session, const XrHapticActionInfo* hapticActionInfo,
+     const XrHapticBaseHeader* hapticFeedback)
+@@ -3949,6 +3972,7 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrGetInstanceProcAddr(
+     DISPATCH(xrGetActionStatePose, OxrGetActionStatePose)
+     DISPATCH(xrCreateActionSpace, OxrCreateActionSpace)
+     DISPATCH(xrApplyHapticFeedback, OxrApplyHapticFeedback)
++    DISPATCH(xrSubmitHeadsetAudioOXRSYS, OxrSubmitHeadsetAudioOXRSYS)
+     DISPATCH(xrStopHapticFeedback, OxrStopHapticFeedback)
+     DISPATCH(xrDestroyAction, OxrDestroyAction)
+     DISPATCH(xrGetActionStateVector2f, OxrGetActionStateVector2f)
+diff --git a/runtime/src/Session.cpp b/runtime/src/Session.cpp
+index 3c64644..d514edb 100644
+--- a/runtime/src/Session.cpp
++++ b/runtime/src/Session.cpp
+@@ -1403,6 +1403,12 @@ void Session::SendHaptics(uint8_t hand, float amplitude, float durationMs, float
+     streamingServer_->SendHaptics(command);
+ }
+ 
++bool Session::SubmitAudio(const float* stereo, uint32_t frames)
++{
++    std::shared_lock streamingLock(streamingServerMutex_);
++    return streamingServer_ != nullptr && streamingServer_->SubmitAudio(stereo, frames);
++}
++
+ XrResult Session::GetStageBounds(XrExtent2Df* bounds)
+ {
+     std::lock_guard<std::mutex> lock(stageBoundsMutex_);
+diff --git a/runtime/src/Session.h b/runtime/src/Session.h
+index e057187..507ede0 100644
+--- a/runtime/src/Session.h
++++ b/runtime/src/Session.h
+@@ -74,6 +74,7 @@ class Session
+     bool HasTrackingConnection() const;
+     // hand: 0 = left, 1 = right. Amplitude 0 stops the hand's vibration.
+     void SendHaptics(uint8_t hand, float amplitude, float durationMs, float frequency);
++    bool SubmitAudio(const float* stereo, uint32_t frames);
+ 
+     // Input manager access
+     InputManager& GetInputManager()
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 3069120..72f9cf2 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -560,6 +560,7 @@ StreamingServer::~StreamingServer()
+         // Destruction would invalidate callback captures and is therefore fatal.
+         std::terminate();
+     }
++    audioSender_.reset();
+ }
+ 
+ std::shared_ptr<StreamingServer::CallbackAccess> StreamingServer::GetCallbackAccess()
+@@ -794,6 +795,7 @@ bool StreamingServer::Start(uint32_t renderWidth, uint32_t renderHeight, uint32_
+ 
+ bool StreamingServer::Stop(std::chrono::nanoseconds timeout)
+ {
++    clientPlaysAudio_.store(false);
+     std::lock_guard<std::mutex> stopLock(stopMutex_);
+ 
+     InvalidateCallbackAccess();
+@@ -1822,6 +1824,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+     }
+     clientSupportsStreamReconfigure_.store(
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
++    clientPlaysAudio_.store(HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_AUDIO_OUTPUT));
+     const bool clientSupportsPassthrough =
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH);
+     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+@@ -2105,6 +2108,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+     }
+     clientSupportsStreamReconfigure_.store(
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE));
++    clientPlaysAudio_.store(HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_AUDIO_OUTPUT));
+     const bool clientSupportsPassthrough =
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH);
+     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+@@ -2336,9 +2340,20 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+     }
+ }
+ 
++bool StreamingServer::SubmitAudio(const float* stereo, uint32_t frames)
++{
++    if (!clientPlaysAudio_.load() || !IsClientConnected() || !Config::Get().GetValues().headsetAudio)
++    {
++        return false;
++    }
++    audioSender_->Push(stereo, frames);
++    return true;
++}
++
+ void StreamingServer::HandleClientDisconnect()
+ {
+     std::lock_guard<std::mutex> disconnectLock(disconnectMutex_);
++    clientPlaysAudio_.store(false);
+     if (!running_.load())
+     {
+         return;
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index d5cd6f0..6ddab4f 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -2,6 +2,8 @@
+ 
+ #pragma once
+ 
++#include "AudioSender.h"
++
+ #include "ClientAdmission.h"
+ #include "DisplayRateNotice.h"
+ 
+@@ -92,6 +94,8 @@ class StreamingServer
+     {
+         return SendControlPayload(&command, sizeof(command));
+     }
++    // False when no headset plays it, so that the app plays it itself.
++    bool SubmitAudio(const float* stereo, uint32_t frames);
+     State GetState() const { return state_.load(); }
+     uint32_t GetTargetRefreshRateHz() const { return targetRefreshRateHz_.load(); }
+ 
+@@ -241,6 +245,9 @@ class StreamingServer
+     std::atomic_bool clientSupportsStreamReconfigure_{false};
+     std::atomic_bool clientSupportsMixedRealityPassthrough_{false};
+     std::atomic_bool clientSupportsSpatialEntity_{false};
++    std::atomic_bool clientPlaysAudio_{false};
++    std::unique_ptr<AudioSender> audioSender_ = std::make_unique<AudioSender>(
++        [this](const oxr::protocol::AudioChunk& chunk, size_t bytes) { SendControlPayload(&chunk, bytes); });
+     std::atomic<oxr::protocol::VideoCodec> activeVideoCodec_{oxr::protocol::VideoCodec::H265};
+     std::atomic<uint32_t> targetRefreshRateHz_{90};
+     std::atomic<float> clientPipelineLatencyMs_{18.0f};

@@ -1,0 +1,489 @@
+diff --git a/runtime/src/EntryPoint.cpp b/runtime/src/EntryPoint.cpp
+index cc8b19a..32d4625 100644
+--- a/runtime/src/EntryPoint.cpp
++++ b/runtime/src/EntryPoint.cpp
+@@ -3463,12 +3463,20 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrGetVulkanDeviceExtensionsKHR(
+     }
+ 
+     // The v1 path creates the device in the application, so advertise the
+-    // MoltenVK extensions required to expose swapchain snapshots to the native
+-    // VideoToolbox/Metal streaming pipeline.
+-    constexpr const char* requiredExtensions =
+-        "VK_KHR_portability_subset " VK_EXT_METAL_OBJECTS_EXTENSION_NAME;
+-    const uint32_t requiredSize =
+-        static_cast<uint32_t>(std::strlen(requiredExtensions) + 1);
++    // extensions required to expose swapchain snapshots to the native
++    // VideoToolbox/Metal streaming pipeline. This call names no physical device:
++    // use the one the runtime selected, or the MoltenVK set before that.
++    std::vector<std::string> extensions = inst->GetVulkanDeviceExtensions();
++    if (extensions.empty())
++    {
++        extensions = RequiredVulkanDeviceExtensions(gVulkanDispatch, VK_NULL_HANDLE);
++    }
++    std::string requiredExtensions;
++    for (const auto& ext : extensions)
++    {
++        requiredExtensions += (requiredExtensions.empty() ? "" : " ") + ext;
++    }
++    const uint32_t requiredSize = static_cast<uint32_t>(requiredExtensions.size() + 1);
+     *bufferCountOutput = requiredSize;
+     if (bufferCapacityInput == 0)
+     {
+@@ -3480,7 +3488,7 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrGetVulkanDeviceExtensionsKHR(
+     }
+     if (buffer != nullptr)
+     {
+-        std::memcpy(buffer, requiredExtensions, requiredSize);
++        std::memcpy(buffer, requiredExtensions.c_str(), requiredSize);
+     }
+     return XR_SUCCESS;
+ }
+@@ -3511,6 +3519,8 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrGetVulkanGraphicsDeviceKHR(
+     std::vector<VkPhysicalDevice> devices(deviceCount);
+     gVulkanDispatch.enumeratePhysicalDevices(vkInstance, &deviceCount, devices.data());
+     *vkPhysicalDevice = devices[0];
++    inst->SetVulkanDeviceExtensions(
++        RequiredVulkanDeviceExtensions(gVulkanDispatch, *vkPhysicalDevice));
+ 
+     if (gVulkanDispatch.getPhysicalDeviceProperties)
+     {
+@@ -3679,35 +3689,19 @@ static XRAPI_ATTR XrResult XRAPI_CALL OxrCreateVulkanDeviceKHR(
+     std::vector<const char*> deviceExts(appDeviceInfo->ppEnabledExtensionNames,
+                                          appDeviceInfo->ppEnabledExtensionNames + appDeviceInfo->enabledExtensionCount);
+ 
+-    // Inject VK_KHR_portability_subset for MoltenVK on macOS.
+-    bool hasPortabilitySubset = false;
+-    for (const auto* ext : deviceExts)
+-    {
+-        if (strcmp(ext, "VK_KHR_portability_subset") == 0)
+-        {
+-            hasPortabilitySubset = true;
+-            break;
+-        }
+-    }
+-    if (!hasPortabilitySubset)
+-    {
+-        deviceExts.push_back("VK_KHR_portability_subset");
+-    }
+-
+-    // Add VK_EXT_metal_objects for the Vulkan-to-Metal streaming snapshot.
+-    bool hasMetalObjects = false;
+-    for (const auto* ext : deviceExts)
++    // Inject the portability subset and the Vulkan-to-Metal streaming snapshot extension.
++    const std::vector<std::string> requiredExts =
++        RequiredVulkanDeviceExtensions(gVulkanDispatch, createInfo->vulkanPhysicalDevice);
++    for (const auto& required : requiredExts)
+     {
+-        if (strcmp(ext, VK_EXT_METAL_OBJECTS_EXTENSION_NAME) == 0)
++        const bool alreadyPresent = std::any_of(
++            deviceExts.begin(), deviceExts.end(),
++            [&required](const char* ext) { return required == ext; });
++        if (!alreadyPresent)
+         {
+-            hasMetalObjects = true;
+-            break;
++            deviceExts.push_back(required.c_str());
+         }
+     }
+-    if (!hasMetalObjects)
+-    {
+-        deviceExts.push_back(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
+-    }
+     modifiedDeviceInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
+     modifiedDeviceInfo.ppEnabledExtensionNames = deviceExts.data();
+ 
+diff --git a/runtime/src/Instance.h b/runtime/src/Instance.h
+index 69dde80..01d308f 100644
+--- a/runtime/src/Instance.h
++++ b/runtime/src/Instance.h
+@@ -9,6 +9,7 @@
+ #include <mutex>
+ #include <memory>
+ #include <unordered_map>
++#include <utility>
+ 
+ class Session;
+ 
+@@ -70,6 +71,12 @@ class Instance
+     bool HasQueriedMetalGraphicsRequirements() const;
+     void MarkVulkanGraphicsRequirementsQueried();
+     bool HasQueriedVulkanGraphicsRequirements() const;
++    // Extensions for the device last returned by xrGetVulkanGraphicsDeviceKHR; empty before that.
++    void SetVulkanDeviceExtensions(std::vector<std::string> extensions)
++    {
++        vulkanDeviceExtensions_ = std::move(extensions);
++    }
++    const std::vector<std::string>& GetVulkanDeviceExtensions() const { return vulkanDeviceExtensions_; }
+     bool IsViewConfigurationTypeSupported(XrViewConfigurationType viewConfigurationType) const;
+ 
+     void SetDebugUtilsObjectName(XrObjectType objectType, uint64_t objectHandle, const char* objectName);
+@@ -113,4 +120,5 @@ class Instance
+     std::unordered_map<DebugUtilsObjectKey, std::string, DebugUtilsObjectKeyHash> debugUtilsObjectNames_;
+     bool metalGraphicsRequirementsQueried_ = false;
+     bool vulkanGraphicsRequirementsQueried_ = false;
++    std::vector<std::string> vulkanDeviceExtensions_;
+ };
+diff --git a/runtime/src/Swapchain.h b/runtime/src/Swapchain.h
+index b7cbb36..3f7d085 100644
+--- a/runtime/src/Swapchain.h
++++ b/runtime/src/Swapchain.h
+@@ -20,6 +20,7 @@ struct VulkanDeviceFunctions
+     PFN_vkBindImageMemory bindImageMemory = nullptr;
+ #if defined(__APPLE__)
+     PFN_vkExportMetalObjectsEXT exportMetalObjects = nullptr;
++    PFN_vkGetMemoryMetalHandleEXT getMemoryMetalHandle = nullptr;
+ #endif
+     PFN_vkCreateCommandPool createCommandPool = nullptr;
+     PFN_vkDestroyCommandPool destroyCommandPool = nullptr;
+diff --git a/runtime/src/SwapchainMetal.mm b/runtime/src/SwapchainMetal.mm
+index e47b3cb..64f6fd5 100644
+--- a/runtime/src/SwapchainMetal.mm
++++ b/runtime/src/SwapchainMetal.mm
+@@ -121,6 +121,32 @@ extern "C" void* OxrsysRetainMetalObjectForSwapchain(void* object)
+     return (void*)[(id)object retain];
+ }
+ 
++// Aliases a Vulkan image bound at offset 0 of an exported heap. The descriptor must describe the
++// same layout the driver chose, so a size that differs from the Vulkan requirements is refused.
++extern "C" void* OxrsysCreateMetalHeapTextureForSwapchain(
++    void* object, uint64_t pixelFormat, uint32_t width, uint32_t height, uint32_t arraySize,
++    uint64_t requiredSize)
++{
++    id<MTLHeap> heap = (__bridge id<MTLHeap>)object;
++    if (heap == nil || heap.type != MTLHeapTypePlacement)
++    {
++        return nullptr;
++    }
++    MTLTextureDescriptor* descriptor = [[[MTLTextureDescriptor alloc] init] autorelease];
++    descriptor.textureType = arraySize > 1 ? MTLTextureType2DArray : MTLTextureType2D;
++    descriptor.pixelFormat = static_cast<MTLPixelFormat>(pixelFormat);
++    descriptor.width = width;
++    descriptor.height = height;
++    descriptor.arrayLength = arraySize;
++    descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    descriptor.resourceOptions = heap.resourceOptions;
++    if ([heap.device heapTextureSizeAndAlignWithDescriptor:descriptor].size != requiredSize)
++    {
++        return nullptr;
++    }
++    return (void*)[heap newTextureWithDescriptor:descriptor offset:0];
++}
++
+ extern "C" void* OxrsysCreateMetalTextureSliceForSwapchain(
+     void* object, uint32_t arraySize, uint32_t arrayIndex)
+ {
+diff --git a/runtime/src/SwapchainVulkan.cpp b/runtime/src/SwapchainVulkan.cpp
+index 6c61e07..97d631e 100644
+--- a/runtime/src/SwapchainVulkan.cpp
++++ b/runtime/src/SwapchainVulkan.cpp
+@@ -3,6 +3,7 @@
+ #include "Swapchain.h"
+ #include "Runtime.h"
+ #include "SwapchainCreateValidation.h"
++#include "VideoTextureFormat.h"
+ #include "VulkanDispatch.h"
+ 
+ #include <spdlog/spdlog.h>
+@@ -21,6 +22,9 @@
+ extern "C" void* OxrsysRetainMetalObjectForSwapchain(void* object);
+ extern "C" void* OxrsysCreateMetalTextureSliceForSwapchain(
+     void* object, uint32_t arraySize, uint32_t arrayIndex);
++extern "C" void* OxrsysCreateMetalHeapTextureForSwapchain(
++    void* object, uint64_t pixelFormat, uint32_t width, uint32_t height, uint32_t arraySize,
++    uint64_t requiredSize);
+ #endif
+ 
+ namespace
+@@ -56,6 +60,8 @@ std::shared_ptr<const VulkanDeviceFunctions> LoadDeviceFunctions(VkDevice device
+ #if defined(__APPLE__)
+     functions->exportMetalObjects =
+         reinterpret_cast<PFN_vkExportMetalObjectsEXT>(get("vkExportMetalObjectsEXT"));
++    functions->getMemoryMetalHandle =
++        reinterpret_cast<PFN_vkGetMemoryMetalHandleEXT>(get("vkGetMemoryMetalHandleEXT"));
+ #endif
+     functions->createCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(get("vkCreateCommandPool"));
+     functions->destroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(get("vkDestroyCommandPool"));
+@@ -89,7 +95,7 @@ bool RequiredVulkanSnapshotFunctionsAvailable(const VulkanDeviceFunctions& funct
+            functions.getImageMemoryRequirements && functions.allocateMemory &&
+            functions.freeMemory && functions.bindImageMemory &&
+ #if defined(__APPLE__)
+-           functions.exportMetalObjects &&
++           (functions.exportMetalObjects || functions.getMemoryMetalHandle) &&
+ #endif
+            functions.createCommandPool && functions.destroyCommandPool &&
+            functions.resetCommandPool &&
+@@ -118,6 +124,20 @@ bool IsVulkanSnapshotFormatSupported(VkFormat format)
+            format == VK_FORMAT_B8G8R8A8_SRGB;
+ }
+ 
++#if defined(__APPLE__)
++uint64_t MetalSnapshotFormat(VkFormat format)
++{
++    switch (format)
++    {
++        case VK_FORMAT_R8G8B8A8_UNORM: return oxrsys::video::MetalRgba8Unorm;
++        case VK_FORMAT_R8G8B8A8_SRGB: return oxrsys::video::MetalRgba8UnormSrgb;
++        case VK_FORMAT_B8G8R8A8_UNORM: return oxrsys::video::MetalBgra8Unorm;
++        case VK_FORMAT_B8G8R8A8_SRGB: return oxrsys::video::MetalBgra8UnormSrgb;
++        default: return 0;
++    }
++}
++#endif
++
+ uint32_t FindMemoryType(VkPhysicalDevice physDevice, uint32_t typeFilter,
+                         VkMemoryPropertyFlags properties)
+ {
+@@ -193,12 +213,13 @@ void Swapchain::InitVulkan(void* /*metalDevice*/, const VulkanGraphicsContext& v
+     const bool isDepth = IsVulkanDepthFormat(format_);
+ #if defined(__APPLE__)
+     const bool hasExportMetalObjects = functions.exportMetalObjects != nullptr;
+-    if (!isDepth && !hasExportMetalObjects)
++    if (!isDepth && !hasExportMetalObjects && functions.getMemoryMetalHandle == nullptr)
+     {
+         initializationResult_ = XR_ERROR_GRAPHICS_DEVICE_INVALID;
+         Runtime::Get().RegisterHandle(handle_, this);
+         spdlog::error(
+-            "OXRSys: Vulkan color swapchains require VK_EXT_metal_objects on macOS");
++            "OXRSys: Vulkan color swapchains require VK_EXT_metal_objects or "
++            "VK_EXT_external_memory_metal on macOS");
+         return;
+     }
+ #endif
+@@ -340,11 +361,20 @@ bool Swapchain::InitVulkanSnapshotPool()
+     exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT;
+     exportInfo.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
+ 
++    // Drivers without VK_EXT_metal_objects (KosmicKrisp) share the snapshot's MTLHeap instead.
++    const bool useMetalHeap = functions.exportMetalObjects == nullptr;
++    VkExternalMemoryImageCreateInfo heapImageInfo{};
++    heapImageInfo.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++    heapImageInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
++    VkExportMemoryAllocateInfo heapMemoryInfo{};
++    heapMemoryInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
++    heapMemoryInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
++
+     for (auto& slot : pool->slots)
+     {
+         VkImageCreateInfo snapshotInfo{};
+         snapshotInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+-        snapshotInfo.pNext = &exportInfo;
++        snapshotInfo.pNext = useMetalHeap ? static_cast<const void*>(&heapImageInfo) : &exportInfo;
+         snapshotInfo.imageType = VK_IMAGE_TYPE_2D;
+         snapshotInfo.format = static_cast<VkFormat>(format_);
+         snapshotInfo.extent = {width_, height_, 1};
+@@ -378,6 +408,7 @@ bool Swapchain::InitVulkanSnapshotPool()
+ 
+         VkMemoryAllocateInfo allocInfo{};
+         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++        allocInfo.pNext = useMetalHeap ? &heapMemoryInfo : nullptr;
+         allocInfo.allocationSize = imageRequirements.size;
+         allocInfo.memoryTypeIndex = memoryType;
+         if (functions.allocateMemory(
+@@ -390,15 +421,32 @@ bool Swapchain::InitVulkanSnapshotPool()
+             return false;
+         }
+ 
+-        VkExportMetalTextureInfoEXT textureInfo{};
+-        textureInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
+-        textureInfo.image = slot.snapshotImage;
+-        textureInfo.plane = VK_IMAGE_ASPECT_COLOR_BIT;
+-        VkExportMetalObjectsInfoEXT objectsInfo{};
+-        objectsInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
+-        objectsInfo.pNext = &textureInfo;
+-        functions.exportMetalObjects(device, &objectsInfo);
+-        slot.metalTexture = OxrsysRetainMetalObjectForSwapchain(textureInfo.mtlTexture);
++        if (useMetalHeap)
++        {
++            VkMemoryGetMetalHandleInfoEXT handleInfo{};
++            handleInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_METAL_HANDLE_INFO_EXT;
++            handleInfo.memory = slot.snapshotMemory;
++            handleInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT;
++            void* heap = nullptr;
++            if (functions.getMemoryMetalHandle(device, &handleInfo, &heap) == VK_SUCCESS)
++            {
++                slot.metalTexture = OxrsysCreateMetalHeapTextureForSwapchain(
++                    heap, MetalSnapshotFormat(snapshotInfo.format), width_, height_, arraySize_,
++                    imageRequirements.size);
++            }
++        }
++        else
++        {
++            VkExportMetalTextureInfoEXT textureInfo{};
++            textureInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT;
++            textureInfo.image = slot.snapshotImage;
++            textureInfo.plane = VK_IMAGE_ASPECT_COLOR_BIT;
++            VkExportMetalObjectsInfoEXT objectsInfo{};
++            objectsInfo.sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT;
++            objectsInfo.pNext = &textureInfo;
++            functions.exportMetalObjects(device, &objectsInfo);
++            slot.metalTexture = OxrsysRetainMetalObjectForSwapchain(textureInfo.mtlTexture);
++        }
+         if (slot.metalTexture == nullptr)
+         {
+             DestroyVulkanSnapshotPoolResources();
+diff --git a/runtime/src/VulkanDispatch.cpp b/runtime/src/VulkanDispatch.cpp
+index 455610d..994c124 100644
+--- a/runtime/src/VulkanDispatch.cpp
++++ b/runtime/src/VulkanDispatch.cpp
+@@ -4,6 +4,9 @@
+ 
+ #ifdef XR_USE_GRAPHICS_API_VULKAN
+ 
++#include <vulkan/vulkan_metal.h>
++
++#include <algorithm>
+ #include <dlfcn.h>
+ 
+ PFN_vkGetInstanceProcAddr ResolveVulkanGetInstanceProcAddrFromProcess(
+@@ -18,4 +21,48 @@ PFN_vkGetInstanceProcAddr ResolveVulkanGetInstanceProcAddrFromProcess(
+         dlsym(RTLD_DEFAULT, "vkGetInstanceProcAddr"));
+ }
+ 
++std::vector<std::string> RequiredVulkanDeviceExtensions(
++    const VulkanDispatch& dispatch, VkPhysicalDevice physicalDevice)
++{
++    constexpr const char* portabilitySubset = "VK_KHR_portability_subset";
++
++    uint32_t count = 0;
++    std::vector<VkExtensionProperties> properties;
++    if (physicalDevice != VK_NULL_HANDLE && dispatch.enumerateDeviceExtensionProperties != nullptr &&
++        dispatch.enumerateDeviceExtensionProperties(
++            physicalDevice, nullptr, &count, nullptr) == VK_SUCCESS)
++    {
++        properties.resize(count);
++        if (dispatch.enumerateDeviceExtensionProperties(
++                physicalDevice, nullptr, &count, properties.data()) != VK_SUCCESS)
++        {
++            count = 0;
++        }
++        properties.resize(count);
++    }
++    if (properties.empty())
++    {
++        return {portabilitySubset, VK_EXT_METAL_OBJECTS_EXTENSION_NAME};
++    }
++
++    auto supports = [&properties](const std::string& name) {
++        return std::any_of(properties.begin(), properties.end(),
++                           [&name](const VkExtensionProperties& ext) { return name == ext.extensionName; });
++    };
++    std::vector<std::string> required;
++    if (supports(portabilitySubset))
++    {
++        required.push_back(portabilitySubset);
++    }
++    if (supports(VK_EXT_METAL_OBJECTS_EXTENSION_NAME))
++    {
++        required.push_back(VK_EXT_METAL_OBJECTS_EXTENSION_NAME);
++    }
++    else if (supports(VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME))
++    {
++        required.push_back(VK_EXT_EXTERNAL_MEMORY_METAL_EXTENSION_NAME);
++    }
++    return required;
++}
++
+ #endif // XR_USE_GRAPHICS_API_VULKAN
+diff --git a/runtime/src/VulkanDispatch.h b/runtime/src/VulkanDispatch.h
+index 4bf7872..ecc549a 100644
+--- a/runtime/src/VulkanDispatch.h
++++ b/runtime/src/VulkanDispatch.h
+@@ -5,6 +5,9 @@
+ #ifdef XR_USE_GRAPHICS_API_VULKAN
+ #include <vulkan/vulkan.h>
+ 
++#include <string>
++#include <vector>
++
+ // Global Vulkan dispatch — all Vulkan calls go through function pointers
+ // resolved from the app's pfnGetInstanceProcAddr. This avoids loading the
+ // system Vulkan loader/MoltenVK which would conflict with app-embedded MoltenVK.
+@@ -19,6 +22,7 @@ struct VulkanDispatch
+     PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
+     PFN_vkGetPhysicalDeviceProperties getPhysicalDeviceProperties = nullptr;
+     PFN_vkGetPhysicalDeviceMemoryProperties getPhysicalDeviceMemoryProperties = nullptr;
++    PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExtensionProperties = nullptr;
+     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
+     PFN_vkCreateDevice createDevice = nullptr;
+ 
+@@ -56,6 +60,8 @@ struct VulkanDispatch
+             getInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties");
+         getPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
+             getInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties");
++        enumerateDeviceExtensionProperties = (PFN_vkEnumerateDeviceExtensionProperties)
++            getInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties");
+         getDeviceProcAddr = (PFN_vkGetDeviceProcAddr)
+             getInstanceProcAddr(inst, "vkGetDeviceProcAddr");
+         createDevice = (PFN_vkCreateDevice)
+@@ -69,4 +75,9 @@ extern VulkanDispatch gVulkanDispatch;
+ PFN_vkGetInstanceProcAddr ResolveVulkanGetInstanceProcAddrFromProcess(
+     const VulkanDispatch& dispatch);
+ 
++// Device extensions the runtime needs to share swapchain snapshots with Metal. Without a physical
++// device, or when its extensions cannot be read, this is the MoltenVK set.
++std::vector<std::string> RequiredVulkanDeviceExtensions(
++    const VulkanDispatch& dispatch, VkPhysicalDevice physicalDevice);
++
+ #endif // XR_USE_GRAPHICS_API_VULKAN
+diff --git a/tests/TestVulkanDispatch.cpp b/tests/TestVulkanDispatch.cpp
+index d4a5f42..2ac2a44 100644
+--- a/tests/TestVulkanDispatch.cpp
++++ b/tests/TestVulkanDispatch.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "VulkanDispatch.h"
+ 
++#include <cstring>
++
+ #ifdef XR_USE_GRAPHICS_API_VULKAN
+ 
+ namespace
+@@ -14,6 +16,21 @@ PFN_vkVoidFunction VKAPI_PTR StubGetInstanceProcAddr(VkInstance, const char*)
+     return nullptr;
+ }
+ 
++std::vector<const char*> gDeviceExtensions;
++
++VkResult VKAPI_PTR StubEnumerateDeviceExtensions(
++    VkPhysicalDevice, const char*, uint32_t* count, VkExtensionProperties* properties)
++{
++    *count = static_cast<uint32_t>(gDeviceExtensions.size());
++    for (size_t i = 0; properties != nullptr && i < gDeviceExtensions.size(); ++i)
++    {
++        std::strncpy(properties[i].extensionName, gDeviceExtensions[i], VK_MAX_EXTENSION_NAME_SIZE);
++    }
++    return VK_SUCCESS;
++}
++
++using Extensions = std::vector<std::string>;
++
+ } // namespace
+ 
+ TEST_CASE("Vulkan resolver prefers app-provided dispatch entry point", "[vulkan]")
+@@ -24,4 +41,26 @@ TEST_CASE("Vulkan resolver prefers app-provided dispatch entry point", "[vulkan]
+     CHECK(ResolveVulkanGetInstanceProcAddrFromProcess(dispatch) == StubGetInstanceProcAddr);
+ }
+ 
++TEST_CASE("Required Vulkan device extensions follow the physical device", "[vulkan]")
++{
++    const Extensions moltenVk = {"VK_KHR_portability_subset", "VK_EXT_metal_objects"};
++    const auto device = reinterpret_cast<VkPhysicalDevice>(uintptr_t{1});
++    VulkanDispatch dispatch = {};
++
++    CHECK(RequiredVulkanDeviceExtensions(dispatch, VK_NULL_HANDLE) == moltenVk);
++    CHECK(RequiredVulkanDeviceExtensions(dispatch, device) == moltenVk);
++
++    dispatch.enumerateDeviceExtensionProperties = StubEnumerateDeviceExtensions;
++    gDeviceExtensions = {"VK_EXT_external_memory_metal", "VK_EXT_metal_objects",
++                         "VK_KHR_portability_subset"};
++    CHECK(RequiredVulkanDeviceExtensions(dispatch, device) == moltenVk);
++
++    gDeviceExtensions = {"VK_KHR_swapchain", "VK_EXT_external_memory_metal"};
++    CHECK(RequiredVulkanDeviceExtensions(dispatch, device) ==
++          Extensions{"VK_EXT_external_memory_metal"});
++
++    gDeviceExtensions = {"VK_KHR_swapchain"};
++    CHECK(RequiredVulkanDeviceExtensions(dispatch, device).empty());
++}
++
+ #endif

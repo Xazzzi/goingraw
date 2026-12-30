@@ -1,0 +1,165 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 006acfc..fdf7597 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -173,6 +173,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestBoundedDrain.cpp
+     tests/TestClientAdmission.cpp
+     tests/TestClientLiveness.cpp
++    tests/TestDisplayRateNotice.cpp
+     tests/TestConfig.cpp
+     tests/TestEncoderHelperIpc.cpp
+     tests/TestEncoderPathPolicy.cpp
+diff --git a/runtime/src/DisplayRateNotice.h b/runtime/src/DisplayRateNotice.h
+new file mode 100644
+index 0000000..20f7c2d
+--- /dev/null
++++ b/runtime/src/DisplayRateNotice.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++namespace oxrsys
++{
++
++// Tells the user once, and again after each change, which display rate was asked for and which is real.
++class DisplayRateNotice
++{
++public:
++    void Reset() { *this = {}; }
++
++    // Called about once a second with the measured rate, 0 if unknown. Returns the line to show, or "".
++    // The headset needs a moment to switch, so a rate counts only once it holds.
++    std::string Update(uint32_t askedHz, uint32_t realHz)
++    {
++        if (realHz == 0)
++        {
++            return {};
++        }
++        held_ = realHz == lastHz_ ? held_ + 1 : 1;
++        lastHz_ = realHz;
++        if (held_ < 4 || realHz == shownHz_)
++        {
++            return {};
++        }
++        shownHz_ = realHz;
++        std::string line = "headset display: asked for " + std::to_string(askedHz) + " Hz, runs at " +
++                           std::to_string(realHz) + " Hz";
++        if (realHz < askedHz)
++        {
++            line += "; power saving on the headset may be the cause";
++        }
++        return line;
++    }
++
++private:
++    uint32_t lastHz_ = 0;
++    uint32_t held_ = 0;
++    uint32_t shownHz_ = 0;
++};
++
++} // namespace oxrsys
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 75b9f53..41237ae 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -1821,6 +1821,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+                  refreshRateHz_,
+                  negotiatedRefresh);
+     targetRefreshRateHz_.store(negotiatedRefresh);
++    displayRateNotice_.Reset();
+     UpdatePredictionHorizon();
+ 
+     state_.store(State::Connected);
+@@ -2094,6 +2095,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+                  refreshRateHz_,
+                  negotiatedRefresh);
+     targetRefreshRateHz_.store(negotiatedRefresh);
++    displayRateNotice_.Reset();
+     UpdatePredictionHorizon();
+ 
+     state_.store(State::Connected);
+@@ -2491,11 +2493,15 @@ void StreamingServer::FollowDisplayRate()
+ {
+     const uint32_t measured = trackingReceiver_ ? trackingReceiver_->MeasureDisplayRateHz() : 0;
+     const uint32_t current = targetRefreshRateHz_.load();
++    if (const std::string line = displayRateNotice_.Update(refreshRateHz_, measured); !line.empty())
++    {
++        oxrsys::StatusLog()->info(line);
++    }
+     if (measured == 0 || measured == current)
+     {
+         return;
+     }
+-    oxrsys::StatusLog()->info("headset display runs at {} Hz, stream changes from {} Hz", measured, current);
++    spdlog::info("StreamingServer: headset display runs at {} Hz, stream changes from {} Hz", measured, current);
+     targetRefreshRateHz_.store(measured);
+     std::lock_guard<std::mutex> lock(encoderMutex_);
+     if (encoder_ != nullptr)
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index d98993a..8c61cdd 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ 
+ #include "ClientAdmission.h"
++#include "DisplayRateNotice.h"
+ 
+ #include <array>
+ #include <atomic>
+@@ -194,6 +195,7 @@ class StreamingServer
+     oxrsys::ClientAdmissionState clientAdmission_;
+     void HandleLatencyReport(const oxr::protocol::LatencyReport& report);
+     void FollowDisplayRate();
++    oxrsys::DisplayRateNotice displayRateNotice_; // control thread only
+     void HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request);
+     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
+     void HandleNackRequest(const oxr::protocol::NackRequest& request);
+diff --git a/tests/TestDisplayRateNotice.cpp b/tests/TestDisplayRateNotice.cpp
+new file mode 100644
+index 0000000..e666ab9
+--- /dev/null
++++ b/tests/TestDisplayRateNotice.cpp
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "DisplayRateNotice.h"
++
++TEST_CASE("DisplayRateNotice waits for the headset to settle and then speaks once", "[streaming]")
++{
++    oxrsys::DisplayRateNotice notice;
++    CHECK(notice.Update(120, 72).empty());
++    CHECK(notice.Update(120, 0).empty());
++    for (int i = 0; i < 3; ++i)
++    {
++        CHECK(notice.Update(120, 120).empty());
++    }
++    CHECK(notice.Update(120, 120) == "headset display: asked for 120 Hz, runs at 120 Hz");
++    CHECK(notice.Update(120, 120).empty());
++}
++
++TEST_CASE("DisplayRateNotice names power saving only for a rate below the asked one", "[streaming]")
++{
++    oxrsys::DisplayRateNotice notice;
++    std::string line;
++    const auto hold = [&](uint32_t rate) {
++        for (int i = 0; i < 4; ++i)
++        {
++            line = notice.Update(90, rate);
++        }
++    };
++    hold(72);
++    CHECK(line == "headset display: asked for 90 Hz, runs at 72 Hz; power saving on the headset may be the cause");
++    hold(120);
++    CHECK(line == "headset display: asked for 90 Hz, runs at 120 Hz");
++    notice.Reset();
++    hold(120);
++    CHECK_FALSE(line.empty());
++}

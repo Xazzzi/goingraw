@@ -1,0 +1,33 @@
+# Streaming settings for `goingraw vr`. Restart it after a change.
+# Comments go on their own lines. .deps/oxrsys/runtime/oxrsys-runtime.toml lists every setting.
+[streaming]
+# 60, 72, 80, 90 or 120
+refresh_rate_hz = 90
+# Eye size: quest3 is 1512x1680, quest3_native is the full 2064x2208.
+render_device = "quest3"
+# foveated_encoding_preset = "light"
+# client_sharpening = 0.2
+# Part of the eye size that is streamed, 0.25 to 1.0. Lower is faster and blurrier.
+resolution_scale = 1
+# Higher is sharper but takes longer to send.
+bitrate_mbps = 100
+# Adaptive bitrate reads unrelated hiccups as congestion and stays low; USB has bandwidth to spare.
+abr_mode = "off"
+keyframe_interval_sec = 2
+pacing_thread = "realtime"
+# "display": the headset predicts controllers for the frame's display time. "current": no prediction there.
+# "current" needs the "OXRSys goingraw" headset app.
+controller_sample_time = "current"
+# Which clock paces the frames: "headset" keeps in step with its display, "mac" runs freely.
+# "headset" needs the "OXRSys goingraw" headset app.
+frame_timing = "headset"
+# When the headset sends controller poses: "auto" whenever it has new ones, 0 only with its frames.
+# 50 to 1000, in tens, sends that many per second. All but 0 need the "OXRSys goingraw" headset app.
+input_rate = "auto"
+# How much of a controller's motion is predicted, 0.0 to 1.0. Less is calmer and lags more.
+# It has no effect with input_rate = 0.
+prediction_strength = 1.0
+# Predict turns less while they slow down, so that rays overshoot less at a stop.
+prediction_braking = true
+# true: the headset measures once per start how often it has new controller and hand poses.
+input_probe = false

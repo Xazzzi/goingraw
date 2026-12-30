@@ -1,0 +1,422 @@
+diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
+index 84f483d..51e4d15 100644
+--- a/runtime/oxrsys-runtime.toml
++++ b/runtime/oxrsys-runtime.toml
+@@ -141,6 +141,9 @@ input_rate = "auto"
+ # effect with input_rate = 0.
+ prediction_strength = 1.0
+ 
++# Predict a controller's turns less while they slow down, so that rays overshoot less at a stop.
++prediction_braking = true
++
+ # Enable headset passthrough as a runtime feature.
+ passthrough_enabled = false
+ 
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index 2fb77cc..af659a1 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -636,6 +636,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.predictionStrength = val;
+             }
+         }
++        else if (key == "prediction_braking")
++        {
++            values.predictionBraking = ParseBool(value, known);
++        }
+         else if (key == "input_rate")
+         {
+             int val;
+@@ -842,7 +846,9 @@ bool Config::ReloadIfChangedLocked(bool force)
+             newValues.spatialPersistence,
+             newValues.headsetAudio,
+             newValues.questLogcat);
+-        ReportOverride();
++        spdlog::info("OXRSys: controllers input_rate={} prediction_strength={:.2f} prediction_braking={} frame_timing={}",
++                     newValues.inputRateHz, newValues.predictionStrength, newValues.predictionBraking,
++                     newValues.frameTiming);
+     }
+ 
+     return true;
+@@ -854,8 +860,7 @@ void Config::ReportOverride()
+     {
+         return;
+     }
+-    oxrsys::StatusLog()->info("settings from {}{}", configFilePath,
+-                              hasConfigFile_ ? "" : " (missing, using the defaults)");
++    spdlog::info("OXRSys: settings from {}{}", configFilePath, hasConfigFile_ ? "" : " (missing, using the defaults)");
+     for (const std::string& line : unknownLines_)
+     {
+         oxrsys::StatusLog()->warn("unknown setting or value in {}, {}", configFilePath, line);
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 7ca0f46..6300138 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -61,6 +61,7 @@ struct ConfigValues
+     std::string controllerSampleTime = "display"; // "display", "current"
+     std::string frameTiming = "headset"; // "headset", "mac"
+     float predictionStrength = 1.0f; // 0 to 1, with inputRateHz only
++    bool predictionBraking = true; // predict less while a turn slows down, with inputRateHz only
+     int inputRateHz = -1; // "auto" as -1, 0 with the frames only, otherwise fixed
+     std::string abrMode = "bitrate"; // "off", "bitrate", "full"
+     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
+diff --git a/runtime/src/ControllerHistory.cpp b/runtime/src/ControllerHistory.cpp
+index 43b4a31..29922ef 100644
+--- a/runtime/src/ControllerHistory.cpp
++++ b/runtime/src/ControllerHistory.cpp
+@@ -25,6 +25,7 @@ constexpr float kRestRadiansPerSecond = 0.5f;
+ // A turn that slows down gets less lead still. It eases off quickly and comes back slowly.
+ constexpr float kBrakeGain = 0.75f;
+ constexpr int64_t kBrakeFitNs = 40 * kMs;
++constexpr float kTuneSeconds = 0.3f;
+ constexpr float kBrakeOnSeconds = 0.010f;
+ constexpr float kBrakeOffSeconds = 0.030f;
+ constexpr float kMaxBrakePerSecond = 60.0f;
+@@ -123,10 +124,31 @@ ControllerHistory::~ControllerHistory()
+     }
+ }
+ 
+-void ControllerHistory::SetStrength(float strength)
++void ControllerHistory::SetTuning(const Tuning& tuning, int64_t nowNs)
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+-    strength_ = strength;
++    if (tuned_ && tuning.strength == tuneTo_.strength && tuning.braking == tuneTo_.braking &&
++        tuning.share == tuneTo_.share)
++    {
++        return;
++    }
++    tuneFrom_ = tuned_ ? TuningAt(nowNs) : tuning;
++    tuneTo_ = tuning;
++    tuneStartNs_ = nowNs;
++    tuned_ = true;
++}
++
++ControllerHistory::Tuning ControllerHistory::GetTuning(int64_t nowNs) const
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    return TuningAt(nowNs);
++}
++
++ControllerHistory::Tuning ControllerHistory::TuningAt(int64_t nowNs) const
++{
++    const float part = glm::smoothstep(0.0f, kTuneSeconds, static_cast<float>(nowNs - tuneStartNs_) / 1.0e9f);
++    return {glm::mix(tuneFrom_.strength, tuneTo_.strength, part), glm::mix(tuneFrom_.braking, tuneTo_.braking, part),
++            glm::mix(tuneFrom_.share, tuneTo_.share, part)};
+ }
+ 
+ void ControllerHistory::Clear()
+@@ -309,9 +331,10 @@ std::optional<ControllerHistory::Latest> ControllerHistory::Find(int hand, int64
+             : linear.front();
+         const glm::vec3 turn = angular.size() >= kMinFitSamples ? Fit(angularTimes, angular).value : angular.front();
+         const float turning = glm::smoothstep(0.0f, kRestRadiansPerSecond, glm::length(turn));
++        const Tuning tuning = TuningAt(nowNs);
+         const float brake = std::max(
+-            1.0f - kBrakeGain * 0.5f * hands_[hand].braking * latest.horizonSeconds, 0.0f);
+-        latest.motion = Motion{move * strength_, turn * (strength_ * kAngularLead * turning * brake)};
++            1.0f - tuning.braking * kBrakeGain * 0.5f * hands_[hand].braking * latest.horizonSeconds, 0.0f);
++        latest.motion = Motion{move * tuning.strength, turn * (tuning.strength * kAngularLead * turning * brake)};
+     }
+     return latest;
+ }
+diff --git a/runtime/src/ControllerHistory.h b/runtime/src/ControllerHistory.h
+index 072520e..89ee04b 100644
+--- a/runtime/src/ControllerHistory.h
++++ b/runtime/src/ControllerHistory.h
+@@ -39,7 +39,16 @@ class ControllerHistory
+     ControllerHistory(const ControllerHistory&) = delete;
+     ControllerHistory& operator=(const ControllerHistory&) = delete;
+ 
+-    void SetStrength(float strength); // 0 to 1, how much of the motion to predict
++    struct Tuning
++    {
++        float strength = 1; // 0 to 1, how much of the motion to predict
++        float braking = 1;  // 0 to 1, how much less to predict while a turn slows down
++        float share = 1;    // 0 to 1, how much of a pose comes from here and not from the headset's frames
++    };
++
++    // Changes take kTuneSeconds, so that they do not make the controllers jump. The first applies at once.
++    void SetTuning(const Tuning& tuning, int64_t nowNs);
++    Tuning GetTuning(int64_t nowNs) const;
+     void Clear();
+     void Add(const oxr::protocol::ControllerSample& sample, int64_t receiveTimeNs);
+     // The file that OXRSYS_INPUT_TRACE names for a recording of all this, or null.
+@@ -114,7 +123,11 @@ class ControllerHistory
+     uint32_t updateRateHz_ = 0;
+     uint32_t fixedRateHz_ = 0;
+ 
+-    float strength_ = 1.0f;
++    Tuning TuningAt(int64_t nowNs) const;
++    Tuning tuneFrom_;
++    Tuning tuneTo_;
++    int64_t tuneStartNs_ = 0;
++    bool tuned_ = false;
+     int64_t frameSampleNs_ = 0;
+     int64_t displayLeadNs_ = 0;
+ 
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 8d8a67a..bfc3d1a 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -975,10 +975,8 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+     {
+         announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CURRENT_TIME_CONTROLLERS;
+     }
+-    if (config.frameTiming == "headset")
+-    {
+-        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_DISPLAY_TIMING;
+-    }
++    // Asked for with every frame_timing and input_rate, so that these can change while connected.
++    announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_DISPLAY_TIMING;
+     // Occlusion is configured separately from support advertisement. Keep it
+     // fail-closed until a valid app depth layer, headset depth, or scene mesh
+     // source is connected to the compositor path.
+@@ -986,15 +984,12 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+     // Headset audio is part of the wire protocol, but the stream is advertised
+     // only once an actual capture/playback path is attached.
+ 
+-    if (config.inputRateHz != 0)
++    announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CONTROLLER_SAMPLES;
++    announce.reserved = config.inputRateHz <= 0 ? oxr::protocol::CONTROLLER_SAMPLE_RATE_AUTO
++                                                : static_cast<uint8_t>(config.inputRateHz / 10);
++    if (ControllerHistory::TracePath() != nullptr)
+     {
+-        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CONTROLLER_SAMPLES;
+-        announce.reserved = config.inputRateHz < 0 ? oxr::protocol::CONTROLLER_SAMPLE_RATE_AUTO
+-                                                   : static_cast<uint8_t>(config.inputRateHz / 10);
+-        if (ControllerHistory::TracePath() != nullptr)
+-        {
+-            announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_SETTLED_POSES;
+-        }
++        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_SETTLED_POSES;
+     }
+ 
+     announce.audioPort = oxr::protocol::AUDIO_PORT;
+@@ -2565,11 +2560,15 @@ void StreamingServer::HandleDisplayTiming(const uint8_t* data, size_t size)
+ {
+     oxr::protocol::DisplayTiming report = {};
+     memcpy(&report, data, std::min(size, sizeof(report)));
+-    if (Config::Get().GetValues().frameTiming != "headset" ||
+-        size < oxr::protocol::DisplayTimingSize(report.sampleCount))
++    if (size < oxr::protocol::DisplayTimingSize(report.sampleCount))
+     {
+         return;
+     }
++    if (Config::Get().GetValues().frameTiming != "headset")
++    {
++        framePhaseLock_->Reset();
++        return;
++    }
+     const int64_t nowNs = SteadyClockNowNs();
+     framePhaseLock_->Report(report, nowNs);
+ 
+@@ -2989,7 +2988,10 @@ void StreamingServer::UpdatePredictionHorizon()
+     float horizonMs = serverPipelineLatencyMs_.load() + clientPipelineLatencyMs_.load();
+     horizonMs = std::clamp(horizonMs, 0.0f, 80.0f);
+     trackingReceiver_->SetPredictionHorizonMs(horizonMs);
+-    trackingReceiver_->SetPredictionStrength(Config::Get().GetValues().predictionStrength);
++    const ConfigValues config = Config::Get().GetValues();
++    trackingReceiver_->SetControllerTuning({.strength = config.predictionStrength,
++                                            .braking = config.predictionBraking ? 1.0f : 0.0f,
++                                            .share = config.inputRateHz != 0 ? 1.0f : 0.0f});
+ }
+ 
+ void StreamingServer::CheckClientLiveness(int64_t nowNs)
+diff --git a/runtime/src/TrackingReceiver.cpp b/runtime/src/TrackingReceiver.cpp
+index 388b7b3..90a7526 100644
+--- a/runtime/src/TrackingReceiver.cpp
++++ b/runtime/src/TrackingReceiver.cpp
+@@ -61,6 +61,41 @@ void StoreVec3(float* dst, const glm::vec3& vec)
+     dst[2] = vec.z;
+ }
+ 
++void MixPose(const float* fromPosition, const float* fromRotation, float* position, float* rotation, float share)
++{
++    const glm::quat from = LoadQuat(fromRotation);
++    const glm::quat to = LoadQuat(rotation);
++    if (glm::dot(from, from) < 0.5f || glm::dot(to, to) < 0.5f)
++    {
++        return; // no aim pose
++    }
++    StoreVec3(position, glm::mix(LoadVec3(fromPosition), LoadVec3(position), share));
++    StoreQuat(rotation, glm::slerp(from, to, share));
++}
++
++// Puts the controller between two poses: share 0 is from, 1 leaves packet as it is.
++void MixController(const oxr::protocol::TrackingPacket& from, oxr::protocol::TrackingPacket& packet, bool left,
++                   float share)
++{
++    if (share >= 1)
++    {
++        return;
++    }
++    if (left)
++    {
++        MixPose(from.leftControllerPos, from.leftControllerRot, packet.leftControllerPos, packet.leftControllerRot, share);
++        MixPose(from.leftControllerAimPos, from.leftControllerAimRot, packet.leftControllerAimPos,
++                packet.leftControllerAimRot, share);
++    }
++    else
++    {
++        MixPose(from.rightControllerPos, from.rightControllerRot, packet.rightControllerPos, packet.rightControllerRot,
++                share);
++        MixPose(from.rightControllerAimPos, from.rightControllerAimRot, packet.rightControllerAimPos,
++                packet.rightControllerAimRot, share);
++    }
++}
++
+ // Predict position using client-reported velocity if available, otherwise finite difference.
+ glm::vec3 PredictPosition(const glm::vec3& previous, const glm::vec3& current,
+                           float dtSeconds, float horizonSeconds, float maxSpeed,
+@@ -594,6 +629,11 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+     return true;
+ }
+ 
++void TrackingReceiver::SetControllerTuning(const ControllerHistory::Tuning& tuning)
++{
++    controllerHistory_.SetTuning(tuning, SteadyClockNowNs());
++}
++
+ void TrackingReceiver::UseControllerHistory(oxr::protocol::TrackingPacket& predicted,
+                                             oxr::protocol::TrackingPacket* newest, int64_t nowNs) const
+ {
+@@ -603,7 +643,10 @@ void TrackingReceiver::UseControllerHistory(oxr::protocol::TrackingPacket& predi
+     {
+         controllerHistory_.NoteFrame(nowNs);
+     }
+-    for (int hand = 0; hand < 2; ++hand)
++    const float share = controllerHistory_.GetTuning(nowNs).share;
++    const TrackingPacket framePredicted = predicted;
++    const TrackingPacket frameNewest = newest != nullptr ? *newest : predicted;
++    for (int hand = 0; hand < 2 && share > 0; ++hand)
+     {
+         const bool left = hand == 0;
+         if ((predicted.trackingFlags &
+@@ -637,6 +680,7 @@ void TrackingReceiver::UseControllerHistory(oxr::protocol::TrackingPacket& predi
+         if (newest != nullptr)
+         {
+             copy(*newest);
++            MixController(frameNewest, *newest, left, share);
+         }
+         if (!latest->motion)
+         {
+@@ -654,6 +698,7 @@ void TrackingReceiver::UseControllerHistory(oxr::protocol::TrackingPacket& predi
+         {
+             controllerHistory_.NoteGuesses(hand, nowNs, horizonNs, guesses);
+         }
++        MixController(framePredicted, predicted, left, share);
+     }
+     if (newest != nullptr)
+     {
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index de4a779..05e3d60 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -60,7 +60,7 @@ class TrackingReceiver
+     void SetClientAddress(uint32_t address) { clientAddress_.store(address); }
+ 
+     void SetPredictionHorizonMs(float predictionHorizonMs);
+-    void SetPredictionStrength(float strength) { controllerHistory_.SetStrength(strength); }
++    void SetControllerTuning(const ControllerHistory::Tuning& tuning);
+     float GetPredictionHorizonMs() const { return predictionHorizonMs_.load(); }
+ 
+     // The headset's display rate. The client stamps each packet with its frame's display time, so
+diff --git a/tests/TestConfig.cpp b/tests/TestConfig.cpp
+index 3ba51d2..e516f64 100644
+--- a/tests/TestConfig.cpp
++++ b/tests/TestConfig.cpp
+@@ -504,6 +504,14 @@ TEST_CASE("Config parser reads prediction_strength", "[config]")
+     CHECK(ParseConfigToml(invalid).predictionStrength == 1.0f);
+ }
+ 
++TEST_CASE("Config parser reads prediction_braking, the last value counts", "[config]")
++{
++    std::istringstream input("[streaming]\nprediction_braking = true\n\n[streaming]\nprediction_braking = false\n");
++    CHECK_FALSE(ParseConfigToml(input).predictionBraking);
++    std::istringstream missing("");
++    CHECK(ParseConfigToml(missing).predictionBraking);
++}
++
+ TEST_CASE("Config parser reads input_rate", "[config]")
+ {
+     std::istringstream input("[streaming]\ninput_rate = 500\n");
+diff --git a/tests/TestControllerHistory.cpp b/tests/TestControllerHistory.cpp
+index da88062..8968bfb 100644
+--- a/tests/TestControllerHistory.cpp
++++ b/tests/TestControllerHistory.cpp
+@@ -83,7 +83,7 @@ TEST_CASE("ControllerHistory does not throw the aim ray around", "[tracking]")
+     history.Add(resting, 3'000 * kMs + kOffset);
+     CHECK(history.Find(0, 3'000 * kMs + kOffset, 40 * kMs)->motion->angular.y < 0.005f);
+ 
+-    history.SetStrength(0);
++    history.SetTuning({.strength = 0}, 3'000 * kMs + kOffset);
+     CHECK(glm::length(history.Find(0, 3'000 * kMs + kOffset, 40 * kMs)->motion->linear) == 0.0f);
+ }
+ 
+@@ -119,6 +119,46 @@ TEST_CASE("ControllerHistory eases off when a turn slows down", "[tracking]")
+     CHECK_THAT(share, WithinAbs(0.8f, 0.02f));
+ }
+ 
++TEST_CASE("ControllerHistory changes its tuning without a jump", "[tracking]")
++{
++    ControllerHistory history;
++    history.SetTuning({}, 0);
++    ControllerHistory::Tuning before = history.GetTuning(1'000 * kMs);
++    CHECK(before.strength == 1.0f);
++    for (int64_t time = 1'000 * kMs; time <= 1'400 * kMs; time += 8 * kMs)
++    {
++        history.SetTuning({.strength = 0.5f, .braking = 0, .share = 0}, time); // again and again, as the server does
++        const ControllerHistory::Tuning now = history.GetTuning(time);
++        CHECK(before.strength - now.strength >= 0);
++        CHECK(before.strength - now.strength < 0.03f);
++        CHECK(before.share - now.share < 0.05f);
++        before = now;
++    }
++    CHECK(before.strength == 0.5f);
++    CHECK(before.braking == 0.0f);
++    CHECK(before.share == 0.0f);
++}
++
++TEST_CASE("ControllerHistory predicts a slowing turn fully without braking", "[tracking]")
++{
++    const auto shareAt = [](float braking) {
++        ControllerHistory history;
++        history.SetTuning({.braking = braking}, 0);
++        float share = 0;
++        for (int64_t time = 1'000 * kMs; time < 1'060 * kMs; time += 2 * kMs)
++        {
++            ControllerSample sample = LeftSample(time);
++            const float speed = 7.0f - 0.1f * float(time / kMs - 1'000);
++            sample.hands[0].angularVelocity[1] = speed;
++            history.Add(sample, time + kOffset);
++            share = history.Find(0, time + kOffset, 40 * kMs)->motion->angular.y / speed;
++        }
++        return share;
++    };
++    CHECK(shareAt(1) < 0.45f);
++    CHECK_THAT(shareAt(0), WithinAbs(0.8f, 0.02f));
++}
++
+ TEST_CASE("ControllerHistory matches the clocks by the fastest transfers", "[tracking]")
+ {
+     ControllerHistory history;
+@@ -172,6 +212,19 @@ TEST_CASE("TrackingReceiver takes controllers from the input thread and falls ba
+     CHECK(newest.leftControllerPos[0] == 2.0f);
+     CHECK(predicted.leftControllerPos[0] == 2.0f);
+ 
++    TrackingReceiver framesMostly;
++    framesMostly.SetPredictionHorizonMs(20);
++    framesMostly.SetControllerTuning({.share = 0.25f});
++    for (int i = 1; i <= 2; ++i)
++    {
++        packet.timestampNs = i * 8 * kMs;
++        framesMostly.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
++    }
++    framesMostly.InjectControllerSample(reinterpret_cast<const uint8_t*>(&sample), sizeof(sample));
++    REQUIRE(framesMostly.GetPredictedPose(predicted, &newest));
++    CHECK_THAT(newest.leftControllerPos[0], WithinAbs(1.25f, 1e-4f));
++    CHECK_THAT(predicted.leftControllerPos[0], WithinAbs(1.25f, 1e-4f));
++
+     receiver.InjectControllerSample(reinterpret_cast<const uint8_t*>(&sample), sizeof(sample) - 1);
+     receiver.Reset();
+     CHECK_FALSE(receiver.GetPredictedPose(predicted, &newest));

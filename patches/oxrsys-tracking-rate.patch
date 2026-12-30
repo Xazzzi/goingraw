@@ -1,0 +1,1624 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d6a76cb..3ae9132 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -193,6 +193,8 @@ add_executable(oxrsys_runtime_tests
+     tests/TestSwapchainCreateValidation.cpp
+     tests/TestTimespecConversion.cpp
+     tests/TestVideoCodecSelection.cpp
++    tests/TestControllerHistory.cpp
++    tests/TestControllerUpdateDetector.cpp
+     tests/TestVideoTextureFormat.cpp
+     tests/TestVulkanDispatch.cpp
+     tests/TestCompositionLayerAlpha.cpp
+@@ -206,6 +208,7 @@ add_executable(oxrsys_runtime_tests
+     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
+     runtime/src/InputManager.cpp
+     runtime/src/TrackingReceiver.cpp
++    runtime/src/ControllerHistory.cpp
+     runtime/src/Config.cpp
+     runtime/src/RuntimePlatform.cpp
+     runtime/src/RuntimeSockets.cpp
+diff --git a/clients/android-vr/app/src/main/cpp/ControllerUpdateDetector.h b/clients/android-vr/app/src/main/cpp/ControllerUpdateDetector.h
+new file mode 100644
+index 0000000..8b76acd
+--- /dev/null
++++ b/clients/android-vr/app/src/main/cpp/ControllerUpdateDetector.h
+@@ -0,0 +1,147 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace oxr
++{
++
++struct DetectorPose
++{
++    bool valid = false;
++    float values[7] = {}; // position, orientation
++};
++
++// Finds out when the runtime has new tracking data for one controller. OpenXR has no event for that and
++// extrapolates every answer, but its answer for one fixed moment changes only when new data came in.
++class ControllerUpdateDetector
++{
++public:
++    static constexpr int64_t kBlockNs = 16'000'000; // how long one moment is asked about
++    static constexpr int64_t kAheadNs = 8'000'000;  // how far ahead of now it stays at least
++    static constexpr int64_t kWindowNs = 1'000'000'000;
++
++    // locate(timeNs) returns a DetectorPose. moving tells whether the controller moves now.
++    template <typename Locate>
++    bool Check(int64_t nowNs, bool moving, Locate&& locate)
++    {
++        bool changed = false;
++        if (momentNs_ == 0 || nowNs > momentNs_ - kAheadNs)
++        {
++            changed = last_.valid && Differs(locate(momentNs_), last_);
++            momentNs_ = nowNs + kBlockNs + kAheadNs;
++            last_ = locate(momentNs_);
++            // Asked twice at once, a usable runtime gives the same answer.
++            ++pairs_;
++            unequalPairs_ += Differs(locate(momentNs_), last_);
++        }
++        else
++        {
++            const DetectorPose pose = locate(momentNs_);
++            changed = Differs(pose, last_);
++            last_ = pose;
++        }
++        Count(nowNs, moving && last_.valid, changed);
++        return changed;
++    }
++
++    // Updates per second while the controller moved, 0 if not known yet.
++    double UpdateRate() const { return updateRate_; }
++    // The runtime's answers do not show its updates.
++    bool Unusable() const { return unusable_; }
++
++private:
++    static bool Differs(const DetectorPose& a, const DetectorPose& b)
++    {
++        constexpr float rounding = 1.0e-6f;
++        if (!a.valid || !b.valid)
++        {
++            return false;
++        }
++        return !std::equal(a.values, a.values + 7, b.values,
++                           [](float x, float y) { return std::abs(x - y) <= rounding; });
++    }
++
++    void Count(int64_t nowNs, bool moving, bool changed)
++    {
++        if (windowStartNs_ == 0)
++        {
++            windowStartNs_ = nowNs;
++        }
++        ++checks_;
++        movingChecks_ += moving;
++        changes_ += changed;
++        if (nowNs - windowStartNs_ < kWindowNs)
++        {
++            return;
++        }
++        if (unequalPairs_ * 2 > pairs_)
++        {
++            unusable_ = true;
++        }
++        // A controller at rest may give no change, so only movement counts.
++        if (movingChecks_ * 10 > checks_ * 8)
++        {
++            silentWindows_ = changes_ < 5 ? silentWindows_ + 1 : 0;
++            unusable_ = unusable_ || silentWindows_ >= 2;
++            updateRate_ = static_cast<double>(changes_) * 1.0e9 / static_cast<double>(nowNs - windowStartNs_);
++        }
++        windowStartNs_ = nowNs;
++        checks_ = movingChecks_ = changes_ = pairs_ = unequalPairs_ = 0;
++    }
++
++    int64_t momentNs_ = 0;
++    DetectorPose last_;
++    int64_t windowStartNs_ = 0;
++    uint32_t checks_ = 0;
++    uint32_t movingChecks_ = 0;
++    uint32_t changes_ = 0;
++    uint32_t pairs_ = 0;
++    uint32_t unequalPairs_ = 0;
++    uint32_t silentWindows_ = 0;
++    double updateRate_ = 0;
++    bool unusable_ = false;
++};
++
++// How often to check: about twice as often as updates come, so that one waits a quarter of their period.
++class ControllerCheckRate
++{
++public:
++    static constexpr double kStartHz = 1000;
++    static constexpr double kMinHz = 200;
++    static constexpr double kMaxHz = 2000;
++
++    double Hz() const { return hz_; }
++
++    // With the update rate just measured. False if updates seem to come on every check at any rate.
++    bool Follow(double updateRate)
++    {
++        if (updateRate <= 0)
++        {
++            return true;
++        }
++        if (updateRate > 0.7 * hz_)
++        {
++            if (hz_ >= kMaxHz)
++            {
++                return updateRate < 0.9 * hz_;
++            }
++            hz_ = std::min(hz_ * 2, kMaxHz);
++            return true;
++        }
++        const double wanted = std::clamp(updateRate * 2, kMinHz, kMaxHz);
++        if (std::abs(wanted - hz_) > hz_ / 4)
++        {
++            hz_ = wanted;
++        }
++        return true;
++    }
++
++private:
++    double hz_ = kStartHz;
++};
++
++} // namespace oxr
+diff --git a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp b/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
+index 2cc3814..c54d732 100644
+--- a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
++++ b/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
+@@ -150,8 +150,35 @@ bool TrackingSender::ConnectTcp(uint16_t trackingPort)
+     return true;
+ }
+ 
++bool TrackingSender::Send(const protocol::ControllerSample& sample)
++{
++    struct
++    {
++        protocol::TcpRecordHeader header;
++        uint8_t payload[sizeof(protocol::ControllerSample)];
++    } record;
++    record.header.type = protocol::TCP_RECORD_CONTROLLER_SAMPLE;
++    record.header.payloadSize = sizeof(sample);
++    memcpy(record.payload, &sample, sizeof(sample));
++
++    std::lock_guard<std::mutex> lock(sendMutex_);
++    if (socket_ < 0 || !usbMode_)
++    {
++        return false;
++    }
++    bool wroteAny = false;
++    const SendResult result = SendAll(socket_, &record, sizeof(record), wroteAny);
++    if (result == SendResult::Failed)
++    {
++        LOGE("USB controller sample send failed; closing TCP tracking socket");
++        Disconnect();
++    }
++    return result == SendResult::Complete;
++}
++
+ bool TrackingSender::Send(const protocol::TrackingPacket& packet)
+ {
++    std::lock_guard<std::mutex> lock(sendMutex_);
+     if (socket_ < 0)
+     {
+         return false;
+diff --git a/clients/android-vr/app/src/main/cpp/TrackingSender.h b/clients/android-vr/app/src/main/cpp/TrackingSender.h
+index 5ecf89c..83fe590 100644
+--- a/clients/android-vr/app/src/main/cpp/TrackingSender.h
++++ b/clients/android-vr/app/src/main/cpp/TrackingSender.h
+@@ -2,6 +2,9 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <mutex>
++#include <ControllerSamples.h>
+ #include <atomic>
+ #include <cstdint>
+ 
+@@ -34,13 +37,16 @@ class TrackingSender
+ 
+     void Disconnect();
+ 
++    // Both may be called from any thread, but not while connecting or disconnecting.
+     bool Send(const protocol::TrackingPacket& packet);
++    bool Send(const protocol::ControllerSample& sample); // USB only
+ 
+     bool IsConnected() const { return socket_ >= 0; }
+     bool IsUsbMode() const { return usbMode_; }
+ 
+ private:
+-    int socket_ = -1;
++    std::mutex sendMutex_;
++    std::atomic<int> socket_{-1};
+     bool usbMode_ = false;
+ };
+ 
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index 5006610..e8e1445 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -2280,6 +2280,8 @@ void XrApp::ResetConnection(const char* reason)
+         networkReceiver_->Stop();
+         networkReceiver_.reset();
+     }
++    StopControllerSampling();
++    controllerSampleRateHz_ = 0;
+     if (trackingSender_)
+     {
+         trackingSender_->Disconnect();
+@@ -2724,6 +2726,11 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+         }
+     }
+ 
++    controllerSampleRateHz_ =
++        usbAdb && (server.serverFeatures & protocol::SERVER_FEATURE_CONTROLLER_SAMPLES) != 0
++            ? static_cast<int>(server.reserved == protocol::CONTROLLER_SAMPLE_RATE_AUTO ? -1 : server.reserved * 10)
++            : 0;
++
+     // Compute aspect-ratio-correct blit viewport within the Quest swapchain.
+     // Mac renders stereo side-by-side: per-eye width = renderWidth / 2.
+     macEyeAspect_ = static_cast<float>(server.renderWidth / 2) /
+@@ -2922,7 +2929,8 @@ void XrApp::SendClientConnect(const char* serverIp)
+     }
+     if (xrConvertTimespecTimeToTimeKHR_ != nullptr)
+     {
+-        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CURRENT_TIME_CONTROLLERS;
++        connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CURRENT_TIME_CONTROLLERS |
++            protocol::CLIENT_CAPABILITY_CONTROLLER_SAMPLES;
+     }
+     connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_INPUT_PROBE;
+     if (CanUseShellPassthrough())
+@@ -4029,6 +4037,13 @@ void XrApp::RunFrame()
+         return;
+     }
+ 
++    if (!controllerSampler_.joinable() && controllerSampleRateHz_ != 0 && IsConnected() &&
++        xrConvertTimespecTimeToTimeKHR_ != nullptr)
++    {
++        stopControllerSampling_ = false;
++        controllerSampler_ = std::thread(&XrApp::ControllerSampleThreadMain, this);
++    }
++
+     // Build composition layers
+     XrCompositionLayerProjection projectionLayer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+     XrCompositionLayerSettingsFB projectionLayerSettings = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+@@ -5717,6 +5732,162 @@ protocol::TrackingPacket XrApp::BuildTrackingPacket(XrTime predictedDisplayTime)
+     return packet;
+ }
+ 
++// input_rate: buttons, head and hands stay with the frames, as a second caller of xrSyncActions could
++// swallow a button press.
++void XrApp::ControllerSampleThreadMain()
++{
++    constexpr int kFallbackRateHz = 500;
++    constexpr int64_t kLongestSilenceNs = 10'000'000;
++    prctl(PR_SET_TIMERSLACK, 1000UL);
++    ControllerUpdateDetector detectors[2];
++    ControllerCheckRate checkRate;
++    double followedRate[2] = {};
++    int fixedRateHz = std::max(controllerSampleRateHz_.load(), 0);
++    protocol::ControllerSample last;
++    int64_t sentNs[2] = {};
++    uint32_t checks = 0, packets = 0, updates[2] = {};
++    int64_t reportNs = SteadyClockNowNs(), reportCpuNs = 0;
++    LOGI("Controller sampling started: %s", fixedRateHz > 0 ? "fixed rate" : "on tracking updates");
++
++    timespec next = {};
++    clock_gettime(CLOCK_MONOTONIC, &next);
++    while (!stopControllerSampling_)
++    {
++        const long periodNs = std::lround(1.0e9 / (fixedRateHz > 0 ? fixedRateHz : checkRate.Hz()));
++        next.tv_nsec += periodNs;
++        next.tv_sec += next.tv_nsec / 1'000'000'000;
++        next.tv_nsec %= 1'000'000'000;
++        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
++        timespec now = {};
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        if ((now.tv_sec - next.tv_sec) * 1'000'000'000 + now.tv_nsec - next.tv_nsec > periodNs)
++        {
++            next = now; // late: go on from here instead of catching up
++        }
++        XrTime time = 0;
++        if (!sessionFocused_ || XR_FAILED(xrConvertTimespecTimeToTimeKHR_(instance_, &now, &time)))
++        {
++            continue;
++        }
++
++        ++checks;
++        protocol::ControllerSample sample;
++        sample.sampleTimeNs = time;
++        for (int hand = 0; hand < 2; ++hand)
++        {
++            bool due = fixedRateHz > 0 || time - sentNs[hand] >= kLongestSilenceNs;
++            if (fixedRateHz == 0)
++            {
++                const float* v = last.hands[hand].linearVelocity;
++                const bool moving = std::hypot(v[0], v[1], v[2]) > 0.1f;
++                const bool updated = detectors[hand].Check(time, moving, [&](int64_t asked) {
++                    DetectorPose pose;
++                    XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
++                    constexpr XrSpaceLocationFlags located =
++                        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++                    pose.valid = XR_SUCCEEDED(xrLocateSpace(gripSpaces_[hand], appSpace_, asked, &location)) &&
++                                 (location.locationFlags & located) == located;
++                    memcpy(pose.values, &location.pose.position, sizeof(location.pose.position));
++                    memcpy(pose.values + 3, &location.pose.orientation, sizeof(location.pose.orientation));
++                    return pose;
++                });
++                updates[hand] += updated;
++                due = due || updated;
++            }
++            if (due)
++            {
++                SampleController(hand, time, sample);
++                sentNs[hand] = time;
++                last.hands[hand] = sample.hands[hand];
++            }
++        }
++
++        if (fixedRateHz == 0)
++        {
++            bool usable = !detectors[0].Unusable() && !detectors[1].Unusable();
++            const double rates[2] = {detectors[0].UpdateRate(), detectors[1].UpdateRate()};
++            if (rates[0] != followedRate[0] || rates[1] != followedRate[1])
++            {
++                std::copy(rates, rates + 2, followedRate);
++                usable = checkRate.Follow(std::max(rates[0], rates[1])) && usable;
++            }
++            if (!usable)
++            {
++                fixedRateHz = kFallbackRateHz;
++                LOGW("Controller updates cannot be told apart here, sampling at a fixed %d Hz", fixedRateHz);
++            }
++        }
++        sample.fixedRateHz = static_cast<uint16_t>(fixedRateHz);
++        sample.updateRateHz = static_cast<uint16_t>(std::lround(std::max(followedRate[0], followedRate[1])));
++        if (sample.flags != 0)
++        {
++            packets += trackingSender_->Send(sample);
++        }
++
++        const int64_t nowNs = SteadyClockNowNs();
++        if (nowNs - reportNs >= 10'000'000'000)
++        {
++            timespec cpu = {};
++            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu);
++            const int64_t cpuNs = cpu.tv_sec * 1'000'000'000 + cpu.tv_nsec;
++            const double seconds = static_cast<double>(nowNs - reportNs) / 1.0e9;
++            LOGI("Controller sampling: checks=%.0f/s updates L=%.0f R=%.0f/s packets=%.0f/s cpu=%.1f%%",
++                 checks / seconds, updates[0] / seconds, updates[1] / seconds, packets / seconds,
++                 static_cast<double>(cpuNs - reportCpuNs) / 1.0e7 / seconds);
++            reportNs = nowNs;
++            reportCpuNs = cpuNs;
++            checks = packets = updates[0] = updates[1] = 0;
++        }
++    }
++    LOGI("Controller sampling stopped");
++}
++
++void XrApp::SampleController(int hand, XrTime time, protocol::ControllerSample& sample) const
++{
++    constexpr XrSpaceLocationFlags located =
++        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++    constexpr XrSpaceVelocityFlags moving =
++        XR_SPACE_VELOCITY_LINEAR_VALID_BIT | XR_SPACE_VELOCITY_ANGULAR_VALID_BIT;
++    protocol::ControllerSampleHand& out = sample.hands[hand];
++    XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
++    XrSpaceLocation grip = {XR_TYPE_SPACE_LOCATION};
++    grip.next = &velocity;
++    if (gripSpaces_[hand] == XR_NULL_HANDLE ||
++        XR_FAILED(xrLocateSpace(gripSpaces_[hand], appSpace_, time, &grip)) ||
++        (grip.locationFlags & located) != located)
++    {
++        return;
++    }
++    uint32_t flags = protocol::CONTROLLER_SAMPLE_VALID;
++    memcpy(out.gripPosition, &grip.pose.position, sizeof(out.gripPosition));
++    memcpy(out.gripOrientation, &grip.pose.orientation, sizeof(out.gripOrientation));
++    if ((velocity.velocityFlags & moving) == moving)
++    {
++        flags |= protocol::CONTROLLER_SAMPLE_VELOCITY_VALID;
++        memcpy(out.linearVelocity, &velocity.linearVelocity, sizeof(out.linearVelocity));
++        memcpy(out.angularVelocity, &velocity.angularVelocity, sizeof(out.angularVelocity));
++    }
++    XrSpaceLocation aim = {XR_TYPE_SPACE_LOCATION};
++    if (aimSpaces_[hand] != XR_NULL_HANDLE &&
++        XR_SUCCEEDED(xrLocateSpace(aimSpaces_[hand], appSpace_, time, &aim)) &&
++        (aim.locationFlags & located) == located)
++    {
++        flags |= protocol::CONTROLLER_SAMPLE_AIM_VALID;
++        memcpy(out.aimPosition, &aim.pose.position, sizeof(out.aimPosition));
++        memcpy(out.aimOrientation, &aim.pose.orientation, sizeof(out.aimOrientation));
++    }
++    sample.flags |= flags << (hand * 8);
++}
++
++void XrApp::StopControllerSampling()
++{
++    stopControllerSampling_ = true;
++    if (controllerSampler_.joinable())
++    {
++        controllerSampler_.join();
++    }
++}
++
+ void XrApp::SendTracking(const protocol::TrackingPacket& packet)
+ {
+     if (!trackingSender_ || !trackingSender_->IsConnected())
+@@ -5733,6 +5904,7 @@ void XrApp::HandleSessionStateChange(XrSessionState newState)
+ {
+     LOGI("Session state: %d -> %d", (int)sessionState_, (int)newState);
+     sessionState_ = newState;
++    sessionFocused_ = newState == XR_SESSION_STATE_FOCUSED;
+ 
+     switch (newState)
+     {
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index 119b2a6..3849940 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -23,6 +23,7 @@
+ #include <openxr/openxr_platform.h>
+ 
+ #include "NetworkReceiver.h"
++#include "ControllerUpdateDetector.h"
+ #include "InputProbe.h"
+ #include <InputProbeProtocol.h>
+ #include "QuestPassthroughAlphaPolicy.h"
+@@ -153,6 +154,9 @@ class XrApp
+     void UpdateReprojectionWarp(bool reusingFrame);
+     protocol::TrackingPacket BuildTrackingPacket(XrTime predictedDisplayTime);
+     void SendTracking(const protocol::TrackingPacket& packet);
++    void ControllerSampleThreadMain();
++    void SampleController(int hand, XrTime time, protocol::ControllerSample& sample) const;
++    void StopControllerSampling(); // before the sender, the spaces or the session go
+     void UpdateShellPose();
+     void UpdateShellInteractions();
+     bool SetShellPassthroughActive(bool active);
+@@ -175,6 +179,10 @@ class XrApp
+     PFN_xrLocateHandJointsEXT xrLocateHandJointsEXT_ = nullptr;
+     XrHandTrackerEXT handTrackers_[2] = {};
+     PFN_xrConvertTimespecTimeToTimeKHR xrConvertTimespecTimeToTimeKHR_ = nullptr;
++    std::thread controllerSampler_;
++    std::atomic<bool> stopControllerSampling_{false};
++    std::atomic<bool> sessionFocused_{false};
++    std::atomic<int> controllerSampleRateHz_{0};  // -1 on updates, 0 if the server does not ask
+     bool foveationAvailable_ = false;
+     bool passthroughExtensionAvailable_ = false;
+     bool passthroughSupported_ = false;
+diff --git a/common/ControllerSamples.h b/common/ControllerSamples.h
+new file mode 100644
+index 0000000..ff73086
+--- /dev/null
++++ b/common/ControllerSamples.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <Protocol.h>
++
++#include <cstddef>
++#include <cstdint>
++
++// goingraw: input_rate asks the client for controller poses apart from its frames, whenever the headset
++// has new ones or at a fixed rate. They travel on the USB tracking connection, only to a server that
++// sets the feature bit.
++namespace oxr::protocol
++{
++
++constexpr uint32_t SERVER_FEATURE_CONTROLLER_SAMPLES = 0x10000000; // with the rate in ServerAnnounce::reserved
++constexpr uint32_t CLIENT_CAPABILITY_CONTROLLER_SAMPLES = 0x10000000;
++constexpr uint8_t CONTROLLER_SAMPLE_RATE_AUTO = 255; // ServerAnnounce::reserved, otherwise a tenth of the rate in Hz
++constexpr TcpRecordType TCP_RECORD_CONTROLLER_SAMPLE = static_cast<TcpRecordType>(0x00C0);
++
++enum ControllerSampleFlags : uint32_t
++{
++    CONTROLLER_SAMPLE_VALID = 0x1, // for the right hand, each flag is shifted left by 8
++    CONTROLLER_SAMPLE_AIM_VALID = 0x2,
++    CONTROLLER_SAMPLE_VELOCITY_VALID = 0x4,
++};
++
++struct ControllerSampleHand
++{
++    float gripPosition[3] = {};
++    float gripOrientation[4] = {}; // x, y, z, w
++    float aimPosition[3] = {};
++    float aimOrientation[4] = {};
++    float linearVelocity[3] = {}; // of the grip, in the tracking space
++    float angularVelocity[3] = {};
++};
++
++struct ControllerSample
++{
++    int64_t sampleTimeNs = 0; // on the clock of TrackingPacket::timestampNs, the time the poses are for
++    uint32_t flags = 0; // a hand without new data has none
++    uint16_t updateRateHz = 0; // the headset's own rate once the client found it
++    uint16_t fixedRateHz = 0;  // set if the client samples at a fixed rate instead
++    ControllerSampleHand hands[2];
++};
++
++} // namespace oxr::protocol
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index f63708b..d048dda 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_library(oxrsys_runtime SHARED
+     src/StreamingServer.cpp
+     src/PacketPacer.cpp
+     src/TrackingReceiver.cpp
++    src/ControllerHistory.cpp
+     src/VulkanDispatch.cpp
+     src/SwapchainCommon.cpp
+     src/SwapchainVulkan.cpp
+diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
+index d488d90..fc05c09 100644
+--- a/runtime/oxrsys-runtime.toml
++++ b/runtime/oxrsys-runtime.toml
+@@ -133,6 +133,10 @@ frame_timing = "headset"
+ # "full" may select live streaming resolution profiles on reliable USB TCP.
+ abr_mode = "bitrate"
+ 
++# When the headset sends controller poses: "auto" whenever it has new ones, 50 to 1000 (in tens) that
++# many times per second, 0 only with its frames. Needs USB and a headset app that supports it.
++input_rate = "auto"
++
+ # Enable headset passthrough as a runtime feature.
+ passthrough_enabled = false
+ 
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index d753fd2..eddc92b 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -627,6 +627,20 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.abrMode = value;
+             }
+         }
++        else if (key == "input_rate")
++        {
++            int val;
++            if (ParseString(value) == "auto")
++            {
++                known = true;
++                values.inputRateHz = -1;
++            }
++            else if (ParseInteger(value, val) && (val == 0 || (val >= 50 && val <= 1000 && val % 10 == 0)))
++            {
++                known = true;
++                values.inputRateHz = val;
++            }
++        }
+         else if (key == "passthrough_enabled")
+         {
+             values.passthroughEnabled = ParseBool(value, known);
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 81be2ff..7102af2 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -60,6 +60,7 @@ struct ConfigValues
+     std::string clientReprojectionMode = "pose"; // "off", "pose", "pose_warp"
+     std::string controllerSampleTime = "display"; // "display", "current"
+     std::string frameTiming = "headset"; // "headset", "mac"
++    int inputRateHz = -1; // "auto" as -1, 0 with the frames only, otherwise fixed
+     std::string abrMode = "bitrate"; // "off", "bitrate", "full"
+     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
+     bool appAlphaBlendPassthrough = false; // Advertise OpenXR alpha blend for explicit MR apps
+diff --git a/runtime/src/ControllerHistory.cpp b/runtime/src/ControllerHistory.cpp
+new file mode 100644
+index 0000000..9720473
+--- /dev/null
++++ b/runtime/src/ControllerHistory.cpp
+@@ -0,0 +1,378 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include "ControllerHistory.h"
++
++#include <spdlog/fmt/fmt.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++
++using namespace oxr::protocol;
++
++namespace
++{
++
++constexpr int64_t kMs = 1'000'000;
++constexpr int64_t kKeepNs = 150 * kMs;
++constexpr int64_t kStaleNs = 30 * kMs;
++constexpr int64_t kFitNs = 40 * kMs;
++constexpr int64_t kReportNs = 10'000 * kMs;
++constexpr size_t kMinFitSamples = 6;
++
++glm::vec3 Vec(const float* v)
++{
++    return {v[0], v[1], v[2]};
++}
++
++glm::quat Quat(const float* q)
++{
++    return glm::normalize(glm::quat(q[3], q[0], q[1], q[2]));
++}
++
++bool Finite(const float* values, size_t count)
++{
++    return std::all_of(values, values + count, [](float v) { return std::isfinite(v); });
++}
++
++double Percentile(std::vector<double>& values, double p)
++{
++    if (values.empty())
++    {
++        return 0;
++    }
++    const auto at = values.begin() + static_cast<long>(p * static_cast<double>(values.size() - 1));
++    std::nth_element(values.begin(), at, values.end());
++    return *at;
++}
++
++// A straight line through velocities, given as its value at the newest sample and its slope per second.
++struct Line
++{
++    glm::vec3 value{0.0f};
++    glm::vec3 slope{0.0f};
++};
++
++Line Fit(const std::vector<float>& times, const std::vector<glm::vec3>& values)
++{
++    float meanTime = 0;
++    glm::vec3 mean(0.0f);
++    for (size_t i = 0; i < times.size(); ++i)
++    {
++        meanTime += times[i];
++        mean += values[i];
++    }
++    meanTime /= static_cast<float>(times.size());
++    mean /= static_cast<float>(times.size());
++    float spread = 0;
++    glm::vec3 slope(0.0f);
++    for (size_t i = 0; i < times.size(); ++i)
++    {
++        spread += (times[i] - meanTime) * (times[i] - meanTime);
++        slope += (times[i] - meanTime) * (values[i] - mean);
++    }
++    slope = spread > 0 ? slope / spread : glm::vec3(0.0f);
++    return {mean - slope * meanTime, slope};
++}
++
++// The mean velocity until the horizon. The change is limited, as it is less certain than the velocity.
++glm::vec3 MeanVelocity(const Line& line, float horizonSeconds, float allowance)
++{
++    glm::vec3 change = line.slope * horizonSeconds * 0.5f;
++    const float limit = glm::length(line.value) + allowance;
++    const float size = glm::length(change);
++    if (size > limit)
++    {
++        change *= limit / size;
++    }
++    return line.value + change;
++}
++
++} // namespace
++
++ControllerHistory::ControllerHistory()
++{
++    if (const char* path = std::getenv("OXRSYS_INPUT_TRACE"); path != nullptr && *path != '\0')
++    {
++        trace_ = std::fopen(path, "w");
++    }
++}
++
++ControllerHistory::~ControllerHistory()
++{
++    if (trace_ != nullptr)
++    {
++        std::fclose(trace_);
++    }
++}
++
++void ControllerHistory::Clear()
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    hands_ = {};
++    updateRateHz_ = fixedRateHz_ = reportedRateHz_ = 0;
++    frameSampleNs_ = 0;
++    matched_ = false;
++}
++
++void ControllerHistory::Match(int64_t sampleTimeNs, int64_t receiveTimeNs)
++{
++    const int64_t offset = receiveTimeNs - sampleTimeNs;
++    if (!matched_)
++    {
++        matched_ = true;
++        bucketStartNs_ = receiveTimeNs;
++        bucketMinNs_ = previousMinNs_ = offset;
++    }
++    if (receiveTimeNs - bucketStartNs_ > 1000 * kMs)
++    {
++        bucketStartNs_ = receiveTimeNs;
++        previousMinNs_ = bucketMinNs_;
++        bucketMinNs_ = offset;
++    }
++    bucketMinNs_ = std::min(bucketMinNs_, offset);
++    offsetNs_ = std::min(bucketMinNs_, previousMinNs_);
++}
++
++void ControllerHistory::Add(const ControllerSample& sample, int64_t receiveTimeNs)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    Match(sample.sampleTimeNs, receiveTimeNs);
++    ++packets_;
++    updateRateHz_ = sample.updateRateHz;
++    fixedRateHz_ = sample.fixedRateHz;
++    for (int i = 0; i < 2; ++i)
++    {
++        HandHistory& hand = hands_[i];
++        const uint32_t flags = (sample.flags >> (i * 8)) & 0xFF;
++        if ((flags & CONTROLLER_SAMPLE_VALID) == 0 ||
++            !Finite(sample.hands[i].gripPosition, sizeof(ControllerSampleHand) / sizeof(float)) ||
++            (!hand.samples.empty() && sample.sampleTimeNs <= hand.samples.back().timeNs))
++        {
++            continue;
++        }
++        hand.samples.push_back({sample.sampleTimeNs, flags, sample.hands[i]});
++        while (sample.sampleTimeNs - hand.samples.front().timeNs > kKeepNs)
++        {
++            hand.samples.pop_front();
++        }
++        hand.lastReceiveNs = receiveTimeNs;
++        ++hand.received;
++        ScorePending(hand);
++    }
++
++    if (trace_ != nullptr)
++    {
++        std::fprintf(trace_, "S %lld %lld %u", static_cast<long long>(sample.sampleTimeNs),
++                     static_cast<long long>(receiveTimeNs), sample.flags);
++        for (const ControllerSampleHand& hand : sample.hands)
++        {
++            for (size_t i = 0; i < sizeof(hand) / sizeof(float); ++i)
++            {
++                std::fprintf(trace_, " %.6g", static_cast<double>(hand.gripPosition[i]));
++            }
++        }
++        std::fputc('\n', trace_);
++    }
++}
++
++void ControllerHistory::AddFrame(const TrackingPacket& packet, int64_t receiveTimeNs)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if ((packet.trackingFlags & TRACKING_FLAG_CONTROLLER_SAMPLE_LEAD_VALID) != 0 &&
++        std::isfinite(packet.controllerSampleLeadMs))
++    {
++        frameSampleNs_ = packet.timestampNs - std::llround(packet.controllerSampleLeadMs * 1.0e6);
++        Match(frameSampleNs_, receiveTimeNs);
++    }
++    else if (matched_)
++    {
++        frameSampleNs_ = receiveTimeNs - offsetNs_; // sampled for the display time, sent about now
++    }
++    displayLeadNs_ = matched_ ? std::clamp<int64_t>(packet.timestampNs - frameSampleNs_, 0, 60 * kMs) : 0;
++    if (trace_ != nullptr)
++    {
++        std::fprintf(trace_, "F %lld %lld %lld\n", static_cast<long long>(packet.timestampNs),
++                     static_cast<long long>(frameSampleNs_), static_cast<long long>(receiveTimeNs));
++    }
++}
++
++int64_t ControllerHistory::TargetNs(int64_t nowNs, int64_t horizonNs) const
++{
++    return nowNs - offsetNs_ + horizonNs + displayLeadNs_;
++}
++
++std::optional<ControllerHistory::Latest> ControllerHistory::Find(int hand, int64_t nowNs, int64_t horizonNs) const
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    const std::deque<HandSample>& samples = hands_[hand].samples;
++    if (samples.empty() || nowNs - hands_[hand].lastReceiveNs > kStaleNs)
++    {
++        return std::nullopt;
++    }
++    const HandSample& newest = samples.back();
++    Latest latest;
++    latest.hand = newest.pose;
++    latest.aimValid = (newest.flags & CONTROLLER_SAMPLE_AIM_VALID) != 0;
++    latest.horizonSeconds = std::clamp(
++        static_cast<float>(TargetNs(nowNs, horizonNs) - newest.timeNs) / 1.0e9f, 0.0f, 0.1f);
++
++    std::vector<float> times;
++    std::vector<glm::vec3> linear;
++    std::vector<glm::vec3> angular;
++    for (auto it = samples.rbegin(); it != samples.rend(); ++it)
++    {
++        const int64_t age = newest.timeNs - it->timeNs;
++        if (age > kFitNs || (it->flags & CONTROLLER_SAMPLE_VELOCITY_VALID) == 0)
++        {
++            break;
++        }
++        times.push_back(static_cast<float>(-age) / 1.0e9f);
++        linear.push_back(Vec(it->pose.linearVelocity));
++        angular.push_back(Vec(it->pose.angularVelocity));
++    }
++    if (times.size() >= kMinFitSamples)
++    {
++        latest.motion = Motion{MeanVelocity(Fit(times, linear), latest.horizonSeconds, 1.0f),
++                               MeanVelocity(Fit(times, angular), latest.horizonSeconds, 8.0f)};
++    }
++    else if (!times.empty())
++    {
++        latest.motion = Motion{linear.front(), angular.front()};
++    }
++    return latest;
++}
++
++void ControllerHistory::NoteFrame(int64_t nowNs)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (!matched_)
++    {
++        return;
++    }
++    if (frameSampleNs_ != 0)
++    {
++        frameAgesMs_.push_back(static_cast<double>(nowNs - offsetNs_ - frameSampleNs_) / 1.0e6);
++    }
++    for (const HandHistory& hand : hands_)
++    {
++        if (!hand.samples.empty() && nowNs - hand.lastReceiveNs < kStaleNs)
++        {
++            agesMs_.push_back(static_cast<double>(nowNs - offsetNs_ - hand.samples.back().timeNs) / 1.0e6);
++        }
++    }
++    if (trace_ != nullptr)
++    {
++        std::fprintf(trace_, "N %lld %lld %lld\n", static_cast<long long>(nowNs), static_cast<long long>(offsetNs_),
++                     static_cast<long long>(displayLeadNs_));
++    }
++}
++
++void ControllerHistory::NoteGuesses(int hand, int64_t nowNs, int64_t horizonNs,
++                                    const std::array<Guess, GuessKinds>& guesses)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    HandHistory& history = hands_[hand];
++    if (history.samples.empty())
++    {
++        return;
++    }
++    const ControllerSampleHand& newest = history.samples.back().pose;
++    if (glm::length(Vec(newest.linearVelocity)) > 0.3f || glm::length(Vec(newest.angularVelocity)) > 1.0f)
++    {
++        history.pending.push_back({TargetNs(nowNs, horizonNs), guesses});
++    }
++}
++
++// Compares guesses with the pose that the headset reported for that time once it came.
++void ControllerHistory::ScorePending(HandHistory& hand)
++{
++    while (!hand.pending.empty() && hand.pending.front().targetNs <= hand.samples.back().timeNs)
++    {
++        const Pending pending = hand.pending.front();
++        hand.pending.pop_front();
++        const auto after = std::lower_bound(
++            hand.samples.begin(), hand.samples.end(), pending.targetNs,
++            [](const HandSample& sample, int64_t time) { return sample.timeNs < time; });
++        if (after == hand.samples.begin() || after == hand.samples.end())
++        {
++            continue;
++        }
++        const auto before = std::prev(after);
++        const int64_t gap = after->timeNs - before->timeNs;
++        if (gap > 15 * kMs)
++        {
++            continue;
++        }
++        const float part = static_cast<float>(pending.targetNs - before->timeNs) / static_cast<float>(gap);
++        const ControllerSampleHand& a = before->pose;
++        const ControllerSampleHand& b = after->pose;
++        const glm::vec3 position = glm::mix(Vec(a.gripPosition), Vec(b.gripPosition), part);
++        const glm::quat orientation = glm::slerp(Quat(a.gripOrientation), Quat(b.gripOrientation), part);
++        for (size_t kind = 0; kind < GuessKinds; ++kind)
++        {
++            const Guess& guess = pending.guesses[kind];
++            const float cosine = std::min(std::abs(glm::dot(guess.orientation, orientation)), 1.0f);
++            missesMm_[kind].push_back(glm::length(guess.position - position) * 1000.0f);
++            missesDegrees_[kind].push_back(glm::degrees(2.0f * std::acos(cosine)));
++        }
++    }
++}
++
++std::string ControllerHistory::TakeRateNotice()
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    const uint32_t rate = fixedRateHz_ > 0 ? fixedRateHz_ : updateRateHz_;
++    const bool known = reportedRateHz_ != 0;
++    if (rate == 0 || (known && (fixedRateHz_ == 0 || reportedRateHz_ == rate)))
++    {
++        return {};
++    }
++    reportedRateHz_ = rate;
++    return fixedRateHz_ > 0 ? fmt::format("controller poses sampled at a fixed {} per second", rate)
++                            : fmt::format("headset has new controller poses about {} times per second", rate);
++}
++
++std::string ControllerHistory::TakeReport(int64_t nowNs)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (reportStartNs_ == 0)
++    {
++        reportStartNs_ = nowNs;
++    }
++    const double seconds = static_cast<double>(nowNs - reportStartNs_) / 1.0e9;
++    if (nowNs - reportStartNs_ < kReportNs || frameAgesMs_.empty())
++    {
++        return {};
++    }
++    std::string line = fmt::format("controller pose age at frame start p50/p95: frame packets {:.1f}/{:.1f}ms",
++                                   Percentile(frameAgesMs_, 0.5), Percentile(frameAgesMs_, 0.95));
++    if (packets_ > 0)
++    {
++        line += fmt::format(", input thread {:.1f}/{:.1f}ms (left {:.0f}/s, right {:.0f}/s, {:.0f} packets/s)",
++                            Percentile(agesMs_, 0.5), Percentile(agesMs_, 0.95), hands_[0].received / seconds,
++                            hands_[1].received / seconds, packets_ / seconds);
++    }
++    if (!missesMm_[0].empty())
++    {
++        line += fmt::format("; miss when moving p50/p95 (n={})", missesMm_[0].size());
++        constexpr const char* names[GuessKinds] = {"unpredicted", "from frames", "from history"};
++        for (size_t kind = 0; kind < GuessKinds; ++kind)
++        {
++            line += fmt::format(" {} {:.1f}/{:.1f}mm {:.1f}/{:.1f}deg", names[kind], Percentile(missesMm_[kind], 0.5),
++                                Percentile(missesMm_[kind], 0.95), Percentile(missesDegrees_[kind], 0.5),
++                                Percentile(missesDegrees_[kind], 0.95));
++        }
++    }
++    reportStartNs_ = nowNs;
++    packets_ = 0;
++    hands_[0].received = hands_[1].received = 0;
++    agesMs_.clear();
++    frameAgesMs_.clear();
++    for (size_t kind = 0; kind < GuessKinds; ++kind)
++    {
++        missesMm_[kind].clear();
++        missesDegrees_[kind].clear();
++    }
++    return line;
++}
+diff --git a/runtime/src/ControllerHistory.h b/runtime/src/ControllerHistory.h
+new file mode 100644
+index 0000000..3cb7f3c
+--- /dev/null
++++ b/runtime/src/ControllerHistory.h
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <ControllerSamples.h>
++
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <deque>
++#include <glm/glm.hpp>
++#include <glm/gtc/quaternion.hpp>
++#include <mutex>
++#include <optional>
++#include <string>
++#include <vector>
++
++// The last 150 ms of controller poses that the headset sent apart from its frames (input_rate).
++// Local times are this machine's steady clock, sample times the headset's.
++class ControllerHistory
++{
++public:
++    struct Motion
++    {
++        glm::vec3 linear{0.0f};
++        glm::vec3 angular{0.0f};
++    };
++
++    struct Latest
++    {
++        oxr::protocol::ControllerSampleHand hand;
++        bool aimValid = false;
++        float horizonSeconds = 0; // from the sample to the time predicted for
++        std::optional<Motion> motion; // mean velocity over that horizon
++    };
++
++    ControllerHistory();
++    ~ControllerHistory();
++    ControllerHistory(const ControllerHistory&) = delete;
++    ControllerHistory& operator=(const ControllerHistory&) = delete;
++
++    void Clear();
++    void Add(const oxr::protocol::ControllerSample& sample, int64_t receiveTimeNs);
++    // The packet of a headset frame, for the clocks and to compare its age.
++    void AddFrame(const oxr::protocol::TrackingPacket& packet, int64_t receiveTimeNs);
++
++    // The newest pose of a hand, and how it moves until horizonNs after the frame is expected to be
++    // taken by the headset. Nothing without recent samples.
++    std::optional<Latest> Find(int hand, int64_t nowNs, int64_t horizonNs) const;
++
++    struct Guess
++    {
++        glm::vec3 position{0.0f};
++        glm::quat orientation{1.0f, 0.0f, 0.0f, 0.0f};
++    };
++    enum GuessKind
++    {
++        Unpredicted,
++        FromFrames,
++        FromHistory,
++        GuessKinds
++    };
++
++    // For the statistics: once per frame, and what each method gave for a moving hand.
++    void NoteFrame(int64_t nowNs);
++    void NoteGuesses(int hand, int64_t nowNs, int64_t horizonNs, const std::array<Guess, GuessKinds>& guesses);
++    // Once, when the client has found the headset's own rate or given up on it, otherwise empty.
++    std::string TakeRateNotice();
++    // A line about every 10 s, otherwise empty.
++    std::string TakeReport(int64_t nowNs);
++
++private:
++    struct Pending
++    {
++        int64_t targetNs; // headset clock
++        std::array<Guess, GuessKinds> guesses;
++    };
++
++    struct HandHistory;
++    void Match(int64_t sampleTimeNs, int64_t receiveTimeNs);
++    int64_t TargetNs(int64_t nowNs, int64_t horizonNs) const;
++    void ScorePending(HandHistory& hand);
++
++    mutable std::mutex mutex_;
++    struct HandSample
++    {
++        int64_t timeNs;
++        uint32_t flags;
++        oxr::protocol::ControllerSampleHand pose;
++    };
++    struct HandHistory
++    {
++        std::deque<HandSample> samples;
++        int64_t lastReceiveNs = 0;
++        std::deque<Pending> pending;
++        uint32_t received = 0;
++    };
++    std::array<HandHistory, 2> hands_;
++    uint32_t reportedRateHz_ = 0;
++
++    // Local minus headset clock, with the shortest transfer of the last one to two seconds.
++    int64_t offsetNs_ = 0;
++    int64_t bucketMinNs_ = 0;
++    int64_t previousMinNs_ = 0;
++    int64_t bucketStartNs_ = 0;
++    bool matched_ = false;
++
++    uint32_t updateRateHz_ = 0;
++    uint32_t fixedRateHz_ = 0;
++
++    int64_t frameSampleNs_ = 0;
++    int64_t displayLeadNs_ = 0;
++
++    int64_t reportStartNs_ = 0;
++    uint32_t packets_ = 0;
++    std::vector<double> agesMs_;
++    std::vector<double> frameAgesMs_;
++    std::array<std::vector<double>, GuessKinds> missesMm_;
++    std::array<std::vector<double>, GuessKinds> missesDegrees_;
++    FILE* trace_ = nullptr;
++};
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 631948d..649798b 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -986,6 +986,13 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+     // Headset audio is part of the wire protocol, but the stream is advertised
+     // only once an actual capture/playback path is attached.
+ 
++    if (config.inputRateHz != 0)
++    {
++        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CONTROLLER_SAMPLES;
++        announce.reserved = config.inputRateHz < 0 ? oxr::protocol::CONTROLLER_SAMPLE_RATE_AUTO
++                                                   : static_cast<uint8_t>(config.inputRateHz / 10);
++    }
++
+     announce.audioPort = oxr::protocol::AUDIO_PORT;
+     announce.foveatedEncodingPreset = foveationPreset;
+     announce.clientFoveationPreset = clientFoveationPreset;
+@@ -1309,6 +1316,11 @@ void StreamingServer::TcpTrackingThread()
+             {
+                 trackingReceiver_->InjectPacket(payload.data(), payload.size());
+             }
++            else if (header.type == oxr::protocol::TCP_RECORD_CONTROLLER_SAMPLE &&
++                     trackingReceiver_ != nullptr && clientUsesUsbAdb_.load())
++            {
++                trackingReceiver_->InjectControllerSample(payload.data(), payload.size());
++            }
+         }
+ 
+         bool shouldClose = true;
+@@ -1819,6 +1831,11 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+     {
+         spdlog::warn("StreamingServer: the headset app of '{}' ignores controller_sample_time", clientName);
+     }
++    if (Config::Get().GetValues().inputRateHz != 0 &&
++        !HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_CONTROLLER_SAMPLES))
++    {
++        spdlog::warn("StreamingServer: the headset app of '{}' ignores input_rate", clientName);
++    }
+     {
+         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+         packetDispatchState_->clientIp = ipStr;
+@@ -2097,6 +2114,11 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+     {
+         spdlog::warn("StreamingServer: the headset app of '{}' ignores controller_sample_time", clientName);
+     }
++    if (Config::Get().GetValues().inputRateHz != 0 &&
++        !HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_CONTROLLER_SAMPLES))
++    {
++        spdlog::warn("StreamingServer: the headset app of '{}' ignores input_rate", clientName);
++    }
+     {
+         std::lock_guard<std::mutex> tcpLock(tcpSocketMutex_);
+         std::lock_guard<std::mutex> lock(packetDispatchState_->mutex);
+diff --git a/runtime/src/TrackingReceiver.cpp b/runtime/src/TrackingReceiver.cpp
+index 9485b5c..3ad0434 100644
+--- a/runtime/src/TrackingReceiver.cpp
++++ b/runtime/src/TrackingReceiver.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MPL-2.0
+ 
+ #include "TrackingReceiver.h"
++#include "StatusLog.h"
+ 
+ #include <spdlog/spdlog.h>
+ 
+@@ -286,6 +287,7 @@ void TrackingReceiver::Reset()
+ {
+     std::lock_guard<std::mutex> lock(poseMutex_);
+     history_.clear();
++    controllerHistory_.Clear();
+     latestPacket_ = {};
+     hasData_.store(false);
+ }
+@@ -344,6 +346,16 @@ void TrackingReceiver::InjectPacket(const uint8_t* data, size_t size)
+     StorePayload(data, size, nullptr);
+ }
+ 
++void TrackingReceiver::InjectControllerSample(const uint8_t* data, size_t size)
++{
++    oxr::protocol::ControllerSample sample;
++    if (data != nullptr && size >= sizeof(sample))
++    {
++        memcpy(&sample, data, sizeof(sample));
++        controllerHistory_.Add(sample, SteadyClockNowNs());
++    }
++}
++
+ void TrackingReceiver::StorePayload(const uint8_t* data, size_t size, const uint32_t* udpSource)
+ {
+     if (data == nullptr || size < kMinTrackingPacketSize)
+@@ -567,10 +579,85 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+                            outPacket.rightControllerAimPos, outPacket.rightControllerAimRot},
+                           controllerDtSeconds, fallbackHorizonSeconds, controllerHorizonSeconds);
+     }
++    UseControllerHistory(outPacket, newest, nowNs);
+ 
+     return true;
+ }
+ 
++void TrackingReceiver::UseControllerHistory(oxr::protocol::TrackingPacket& predicted,
++                                            oxr::protocol::TrackingPacket* newest, int64_t nowNs) const
++{
++    using namespace oxr::protocol;
++    const int64_t horizonNs = std::llround(std::clamp(predictionHorizonMs_.load(), 0.0f, 80.0f) * 1.0e6);
++    if (newest != nullptr)
++    {
++        controllerHistory_.NoteFrame(nowNs);
++    }
++    for (int hand = 0; hand < 2; ++hand)
++    {
++        const bool left = hand == 0;
++        if ((predicted.trackingFlags &
++             (left ? TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE : TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE)) == 0)
++        {
++            continue;
++        }
++        const std::optional<ControllerHistory::Latest> latest = controllerHistory_.Find(hand, nowNs, horizonNs);
++        if (!latest)
++        {
++            continue;
++        }
++        const auto copy = [&](TrackingPacket& packet) {
++            const ControllerSampleHand& from = latest->hand;
++            memcpy(left ? packet.leftControllerPos : packet.rightControllerPos, from.gripPosition, sizeof(from.gripPosition));
++            memcpy(left ? packet.leftControllerRot : packet.rightControllerRot, from.gripOrientation, sizeof(from.gripOrientation));
++            float* aimPosition = left ? packet.leftControllerAimPos : packet.rightControllerAimPos;
++            float* aimRotation = left ? packet.leftControllerAimRot : packet.rightControllerAimRot;
++            memset(aimPosition, 0, sizeof(from.aimPosition));
++            memset(aimRotation, 0, sizeof(from.aimOrientation));
++            if (latest->aimValid)
++            {
++                memcpy(aimPosition, from.aimPosition, sizeof(from.aimPosition));
++                memcpy(aimRotation, from.aimOrientation, sizeof(from.aimOrientation));
++            }
++        };
++        float* position = left ? predicted.leftControllerPos : predicted.rightControllerPos;
++        float* rotation = left ? predicted.leftControllerRot : predicted.rightControllerRot;
++        std::array<ControllerHistory::Guess, ControllerHistory::GuessKinds> guesses;
++        guesses[ControllerHistory::FromFrames] = {LoadVec3(position), LoadQuat(rotation)};
++        if (newest != nullptr)
++        {
++            copy(*newest);
++        }
++        if (!latest->motion)
++        {
++            continue;
++        }
++        copy(predicted);
++        guesses[ControllerHistory::Unpredicted] = {LoadVec3(position), LoadQuat(rotation)};
++        PredictController({position, rotation, &latest->motion->linear.x, &latest->motion->angular.x, true,
++                           position, rotation,
++                           left ? predicted.leftControllerAimPos : predicted.rightControllerAimPos,
++                           left ? predicted.leftControllerAimRot : predicted.rightControllerAimRot},
++                          0.0f, 0.0f, latest->horizonSeconds);
++        guesses[ControllerHistory::FromHistory] = {LoadVec3(position), LoadQuat(rotation)};
++        if (newest != nullptr)
++        {
++            controllerHistory_.NoteGuesses(hand, nowNs, horizonNs, guesses);
++        }
++    }
++    if (newest != nullptr)
++    {
++        if (const std::string notice = controllerHistory_.TakeRateNotice(); !notice.empty())
++        {
++            oxrsys::StatusLog()->info(notice);
++        }
++        if (const std::string report = controllerHistory_.TakeReport(nowNs); !report.empty())
++        {
++            spdlog::info("TrackingReceiver: {}", report);
++        }
++    }
++}
++
+ uint32_t TrackingReceiver::MeasureDisplayRateHz() const
+ {
+     std::lock_guard<std::mutex> lock(poseMutex_);
+@@ -659,6 +746,7 @@ void TrackingReceiver::StorePacket(const oxr::protocol::TrackingPacket& packet,
+         StoreQuat(normalizedPacket.rightControllerRot,
+                   CanonicalizeQuat(LoadQuat(packet.rightControllerRot), rightControllerReference));
+ 
++        controllerHistory_.AddFrame(packet, receiveTimeNs);
+         latestPacket_ = normalizedPacket;
+         history_.push_back({normalizedPacket, receiveTimeNs});
+         while (history_.size() > MaxHistorySamples)
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index fd982a5..a5fff7d 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -9,6 +9,7 @@
+ #include <mutex>
+ #include <thread>
+ 
++#include "ControllerHistory.h"
+ #include "RuntimeSockets.h"
+ 
+ #include <Protocol.h>
+@@ -37,13 +38,17 @@ class TrackingReceiver
+     // Get the latest tracking data (thread-safe)
+     bool GetLatestPose(oxr::protocol::TrackingPacket& outPacket) const;
+     bool GetFreshPose(oxr::protocol::TrackingPacket& outPacket) const;
+-    // newest receives the sample that the prediction started from, as it arrived.
++    // newest receives the sample that the prediction started from, as it arrived. The app's frame asks
++    // for it, and so the statistics count only calls that do.
+     bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
+                           oxr::protocol::TrackingPacket* newest = nullptr) const;
+ 
+     // Inject a tracking packet from TCP (USB mode) — same effect as receiving via UDP
+     void InjectPacket(const uint8_t* data, size_t size);
+ 
++    // A controller sample of the client's input thread, from the same connection.
++    void InjectControllerSample(const uint8_t* data, size_t size);
++
+     // A UDP tracking datagram. It is stored only when its source is the connected client's
+     // address (see SetClientAddress); any other sender is ignored.
+     void ReceivePacket(const uint8_t* data, size_t size, const sockaddr_in& source);
+@@ -94,6 +99,11 @@ class TrackingReceiver
+     std::atomic<uint64_t> reorderedDropCount_{0};
+     std::atomic<uint32_t> clientAddress_{0};
+ 
++    // Puts the poses of the input thread, if there are any, in place of those from the frame packets.
++    void UseControllerHistory(oxr::protocol::TrackingPacket& predicted, oxr::protocol::TrackingPacket* newest,
++                              int64_t nowNs) const;
++    mutable ControllerHistory controllerHistory_;
++
+     mutable std::mutex poseMutex_;
+     oxr::protocol::TrackingPacket latestPacket_ = {};
+     std::deque<HistorySample> history_;
+diff --git a/tests/TestConfig.cpp b/tests/TestConfig.cpp
+index c2df47e..42c41ff 100644
+--- a/tests/TestConfig.cpp
++++ b/tests/TestConfig.cpp
+@@ -495,3 +495,16 @@ TEST_CASE("Config parser reads frame_timing", "[config]")
+     std::istringstream invalid("[streaming]\nframe_timing = \"moon\"\n");
+     CHECK(ParseConfigToml(invalid).frameTiming == "headset");
+ }
++
++TEST_CASE("Config parser reads input_rate", "[config]")
++{
++    std::istringstream input("[streaming]\ninput_rate = 500\n");
++    CHECK(ParseConfigToml(input).inputRateHz == 500);
++    std::istringstream off("[streaming]\ninput_rate = 0\n");
++    CHECK(ParseConfigToml(off).inputRateHz == 0);
++    for (const char* text : {"[streaming]\ninput_rate = \"auto\"\n", "[streaming]\ninput_rate = 5000\n", ""})
++    {
++        std::istringstream automatic(text);
++        CHECK(ParseConfigToml(automatic).inputRateHz == -1);
++    }
++}
+diff --git a/tests/TestControllerHistory.cpp b/tests/TestControllerHistory.cpp
+new file mode 100644
+index 0000000..ed073f4
+--- /dev/null
++++ b/tests/TestControllerHistory.cpp
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++#include <catch2/matchers/catch_matchers_floating_point.hpp>
++
++#include "TrackingReceiver.h"
++
++#include <cmath>
++
++using namespace oxr::protocol;
++using Catch::Matchers::WithinAbs;
++
++namespace
++{
++constexpr int64_t kMs = 1'000'000;
++constexpr int64_t kOffset = 5'000 * kMs; // local minus headset clock
++
++float Swing(int64_t timeNs) { return 0.3f * std::sin(9.0f * float(timeNs) / 1.0e9f); }
++float SwingSpeed(int64_t timeNs) { return 2.7f * std::cos(9.0f * float(timeNs) / 1.0e9f); }
++
++ControllerSample LeftSample(int64_t timeNs)
++{
++    ControllerSample sample;
++    sample.sampleTimeNs = timeNs;
++    sample.flags = CONTROLLER_SAMPLE_VALID | CONTROLLER_SAMPLE_VELOCITY_VALID;
++    sample.hands[0].gripPosition[0] = Swing(timeNs);
++    sample.hands[0].gripOrientation[3] = 1.0f;
++    sample.hands[0].linearVelocity[0] = SwingSpeed(timeNs);
++    return sample;
++}
++
++float PredictedX(const ControllerHistory::Latest& latest)
++{
++    return latest.hand.gripPosition[0] + latest.motion->linear.x * latest.horizonSeconds;
++}
++} // namespace
++
++TEST_CASE("ControllerHistory predicts a swinging hand", "[tracking]")
++{
++    ControllerHistory history;
++    float worst = 0;
++    float worstStraight = 0;
++    for (int64_t time = 1'000 * kMs; time < 3'000 * kMs; time += 2 * kMs)
++    {
++        history.Add(LeftSample(time), time + kOffset);
++        if (time < 1'100 * kMs)
++        {
++            continue;
++        }
++        const auto latest = history.Find(0, time + kOffset, 40 * kMs);
++        REQUIRE(latest);
++        REQUIRE(latest->motion);
++        CHECK_THAT(latest->horizonSeconds, WithinAbs(0.040f, 1e-4f));
++        const float truth = Swing(time + 40 * kMs);
++        worst = std::max(worst, std::abs(PredictedX(*latest) - truth));
++        worstStraight = std::max(worstStraight, std::abs(Swing(time) + SwingSpeed(time) * 0.040f - truth));
++    }
++    CHECK(worst < worstStraight / 2);
++    CHECK_FALSE(history.Find(1, 3'000 * kMs + kOffset, 0));
++}
++
++TEST_CASE("ControllerHistory matches the clocks by the fastest transfers", "[tracking]")
++{
++    ControllerHistory history;
++    int64_t time = 0;
++    for (int i = 1; i < 400; ++i)
++    {
++        time = i * 2 * kMs;
++        history.Add(LeftSample(time), time + kOffset + (i % 7) * kMs);
++    }
++    const auto latest = history.Find(0, time + kOffset + 10 * kMs, 0);
++    REQUIRE(latest);
++    CHECK_THAT(latest->horizonSeconds, WithinAbs(0.010f, 1e-4f));
++}
++
++TEST_CASE("ControllerHistory gives nothing when samples stop, and skips bad ones", "[tracking]")
++{
++    ControllerHistory history;
++    history.Add(LeftSample(100 * kMs), 100 * kMs + kOffset);
++    CHECK(history.Find(0, 120 * kMs + kOffset, 0));
++    CHECK_FALSE(history.Find(0, 140 * kMs + kOffset, 0));
++
++    ControllerSample bad = LeftSample(150 * kMs);
++    bad.hands[0].aimPosition[1] = NAN;
++    history.Add(bad, 150 * kMs + kOffset);
++    CHECK_FALSE(history.Find(0, 151 * kMs + kOffset, 0));
++}
++
++TEST_CASE("TrackingReceiver takes controllers from the input thread and falls back to the frames", "[tracking]")
++{
++    TrackingReceiver receiver;
++    receiver.SetPredictionHorizonMs(20);
++    TrackingPacket packet = {};
++    packet.trackingFlags = TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE | TRACKING_FLAG_CONTROLLER_SAMPLE_LEAD_VALID;
++    packet.headOrientation[3] = packet.leftControllerRot[3] = packet.rightControllerRot[3] = 1.0f;
++    packet.leftControllerPos[0] = 1.0f;
++    for (int i = 1; i <= 2; ++i)
++    {
++        packet.timestampNs = i * 8 * kMs;
++        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
++    }
++    TrackingPacket predicted;
++    TrackingPacket newest;
++    REQUIRE(receiver.GetPredictedPose(predicted, &newest));
++    CHECK(newest.leftControllerPos[0] == 1.0f);
++
++    ControllerSample sample = LeftSample(17 * kMs);
++    sample.hands[0].gripPosition[0] = 2.0f;
++    sample.hands[0].linearVelocity[0] = 0.0f;
++    receiver.InjectControllerSample(reinterpret_cast<const uint8_t*>(&sample), sizeof(sample));
++    REQUIRE(receiver.GetPredictedPose(predicted, &newest));
++    CHECK(newest.leftControllerPos[0] == 2.0f);
++    CHECK(predicted.leftControllerPos[0] == 2.0f);
++
++    receiver.InjectControllerSample(reinterpret_cast<const uint8_t*>(&sample), sizeof(sample) - 1);
++    receiver.Reset();
++    CHECK_FALSE(receiver.GetPredictedPose(predicted, &newest));
++}
++
++TEST_CASE("ControllerSample keeps its layout", "[protocol]")
++{
++    CHECK(offsetof(ControllerSample, hands) == 16);
++    CHECK(sizeof(ControllerSample) == 176);
++}
+diff --git a/tests/TestControllerUpdateDetector.cpp b/tests/TestControllerUpdateDetector.cpp
+new file mode 100644
+index 0000000..997d258
+--- /dev/null
++++ b/tests/TestControllerUpdateDetector.cpp
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++#include <catch2/matchers/catch_matchers_floating_point.hpp>
++
++#include "ControllerUpdateDetector.h"
++
++#include <functional>
++
++using namespace oxr;
++using Catch::Matchers::WithinRel;
++
++namespace
++{
++// A runtime that measures a swinging controller at some rate and extrapolates from there.
++struct Runtime
++{
++    double updateHz = 480;
++    bool still = false;
++    bool noisy = false;
++    bool clamps = false; // knows nothing about a time ahead and answers the same for all of them
++    uint32_t calls = 0;
++
++    DetectorPose Locate(int64_t nowNs, int64_t askedNs)
++    {
++        ++calls;
++        const double measured = std::floor(double(nowNs) / 1.0e9 * updateHz) / updateHz;
++        DetectorPose pose;
++        pose.valid = true;
++        if (!still && !clamps)
++        {
++            const double ahead = double(askedNs) / 1.0e9 - measured;
++            pose.values[0] = float(0.3 * std::sin(9 * measured) + 2.7 * std::cos(9 * measured) * ahead);
++        }
++        pose.values[1] = noisy ? float(calls % 2) * 0.01f : 0.0f;
++        pose.values[6] = 1.0f;
++        return pose;
++    }
++};
++
++struct Result
++{
++    double updateRate = 0;
++    double checkHz = 0;
++    bool usable = true;
++    uint32_t found = 0; // in the last second
++};
++
++Result Run(Runtime runtime, int seconds = 8)
++{
++    ControllerUpdateDetector detector;
++    ControllerCheckRate rate;
++    Result result;
++    double followed = 0;
++    for (double now = 1.0e9; now < (seconds + 1) * 1.0e9; now += 1.0e9 / rate.Hz())
++    {
++        const bool changed = detector.Check(int64_t(now), !runtime.still, [&](int64_t asked) {
++            return runtime.Locate(int64_t(now), asked);
++        });
++        result.found += changed && now > seconds * 1.0e9;
++        if (detector.UpdateRate() != followed)
++        {
++            followed = detector.UpdateRate();
++            result.usable = result.usable && rate.Follow(followed);
++        }
++        result.usable = result.usable && !detector.Unusable();
++    }
++    result.updateRate = detector.UpdateRate();
++    result.checkHz = rate.Hz();
++    return result;
++}
++} // namespace
++
++TEST_CASE("ControllerUpdateDetector finds the headset's own rate", "[input]")
++{
++    for (const double hz : {90.0, 250.0, 480.0, 800.0})
++    {
++        CAPTURE(hz);
++        Runtime runtime;
++        runtime.updateHz = hz;
++        const Result result = Run(runtime);
++        CHECK(result.usable);
++        CHECK_THAT(result.updateRate, WithinRel(hz, 0.05));
++        CHECK_THAT(double(result.found), WithinRel(hz, 0.05));
++        CHECK(result.checkHz >= std::min(hz * 1.5, ControllerCheckRate::kMaxHz));
++        CHECK(result.checkHz <= std::max(hz * 2.7, ControllerCheckRate::kMinHz));
++    }
++}
++
++TEST_CASE("ControllerUpdateDetector does not take rest for a failure", "[input]")
++{
++    Runtime runtime;
++    runtime.still = true;
++    const Result result = Run(runtime);
++    CHECK(result.usable);
++    CHECK(result.checkHz == ControllerCheckRate::kStartHz);
++}
++
++TEST_CASE("ControllerUpdateDetector gives up on runtimes that do not show updates", "[input]")
++{
++    Runtime noisy;
++    noisy.noisy = true;
++    CHECK_FALSE(Run(noisy).usable);
++
++    Runtime clamps;
++    clamps.clamps = true;
++    CHECK_FALSE(Run(clamps).usable);
++
++    Runtime everyCheck;
++    everyCheck.updateHz = 20'000;
++    CHECK_FALSE(Run(everyCheck).usable);
++}

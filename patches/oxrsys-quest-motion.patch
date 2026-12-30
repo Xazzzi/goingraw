@@ -1,0 +1,382 @@
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index fa2c141..c761385 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -2435,6 +2435,8 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
+         MaybeRequestStreamReconfigure(decision.targetResolutionScale);
+     }
+ 
++    FollowDisplayRate();
++
+     static auto lastLogTime = Clock::now();
+     auto now = Clock::now();
+     if (now - lastLogTime >= std::chrono::seconds(1))
+@@ -2454,6 +2456,25 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
+     }
+ }
+ 
++// The Quest client asks for the configured refresh rate and reports the current one at once, before
++// the panel has switched. The stream would then keep the old rate and the headset repeat frames.
++void StreamingServer::FollowDisplayRate()
++{
++    const uint32_t measured = trackingReceiver_ ? trackingReceiver_->MeasureDisplayRateHz() : 0;
++    const uint32_t current = targetRefreshRateHz_.load();
++    if (measured == 0 || measured == current)
++    {
++        return;
++    }
++    spdlog::info("StreamingServer: headset display runs at {}Hz, stream changes from {}Hz", measured, current);
++    targetRefreshRateHz_.store(measured);
++    std::lock_guard<std::mutex> lock(encoderMutex_);
++    if (encoder_ != nullptr)
++    {
++        encoder_->SetFrameRate(measured);
++    }
++}
++
+ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request)
+ {
+     requestKeyframeCount_.fetch_add(1);
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index 999bfd2..d98993a 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -193,6 +193,7 @@ class StreamingServer
+     // last refused a ClientConnect and when that was last logged (see ClientAdmission.h).
+     oxrsys::ClientAdmissionState clientAdmission_;
+     void HandleLatencyReport(const oxr::protocol::LatencyReport& report);
++    void FollowDisplayRate();
+     void HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request);
+     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
+     void HandleNackRequest(const oxr::protocol::NackRequest& request);
+diff --git a/runtime/src/TrackingReceiver.cpp b/runtime/src/TrackingReceiver.cpp
+index 6b41304..6df7375 100644
+--- a/runtime/src/TrackingReceiver.cpp
++++ b/runtime/src/TrackingReceiver.cpp
+@@ -8,7 +8,9 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
++#include <vector>
+ #include <glm/glm.hpp>
+ #include <glm/gtc/constants.hpp>
+ #include <glm/gtc/quaternion.hpp>
+@@ -154,6 +156,65 @@ glm::quat PredictOrientation(const glm::quat& previous, const glm::quat& current
+     return glm::normalize(extra * cur);
+ }
+ 
++bool IsFinite(const glm::vec3& v)
++{
++    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
++}
++
++struct ControllerFields
++{
++    const float* previousPosition;
++    const float* previousRotation;
++    const float* linearVelocity;
++    const float* angularVelocity;
++    bool velocityValid;
++    float* position;
++    float* rotation;
++    float* aimPosition;
++    float* aimRotation;
++};
++
++// Predicts the grip pose and carries the aim pose with it, since both belong to one rigid body.
++// Measured velocities allow the full horizon; differences between packets are too noisy for that.
++void PredictController(const ControllerFields& fields, float dtSeconds, float fallbackHorizonSeconds,
++                       float horizonSeconds)
++{
++    constexpr float maxSpeed = 6.0f;
++    const float maxRadians = glm::radians(45.0f);
++    const glm::vec3 position = LoadVec3(fields.position);
++    const glm::quat rotation = LoadQuat(fields.rotation);
++    const glm::vec3 linear = LoadVec3(fields.linearVelocity);
++    const glm::vec3 angular = LoadVec3(fields.angularVelocity);
++
++    glm::vec3 predictedPosition;
++    glm::quat predictedRotation;
++    if (fields.velocityValid && IsFinite(linear) && IsFinite(angular))
++    {
++        predictedPosition = PredictPosition(position, position, 0.0f, horizonSeconds, maxSpeed, linear, true);
++        predictedRotation = PredictOrientationFromVelocity(rotation, angular, horizonSeconds, maxRadians);
++    }
++    else
++    {
++        predictedPosition = PredictPosition(LoadVec3(fields.previousPosition), position, dtSeconds,
++                                            fallbackHorizonSeconds * 0.5f, maxSpeed);
++        predictedRotation = PredictOrientation(LoadQuat(fields.previousRotation), rotation, dtSeconds,
++                                               fallbackHorizonSeconds, maxRadians);
++    }
++
++    // An unset aim pose has no rotation, or no rotation and no position; readers then use the grip.
++    const float* q = fields.aimRotation;
++    const glm::vec3 aimPosition = LoadVec3(fields.aimPosition);
++    const bool turned = q[0] != 0.0f || q[1] != 0.0f || q[2] != 0.0f;
++    if (turned || (q[3] != 0.0f && aimPosition != glm::vec3(0.0f)))
++    {
++        const glm::quat change = predictedRotation * glm::inverse(rotation);
++        StoreVec3(fields.aimPosition, predictedPosition + change * (aimPosition - position));
++        StoreQuat(fields.aimRotation, change * LoadQuat(q));
++    }
++    StoreVec3(fields.position, predictedPosition);
++    StoreQuat(fields.rotation, predictedRotation);
++}
++
+ } // namespace
+ 
+ TrackingReceiver::~TrackingReceiver()
+@@ -391,7 +452,6 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+     float headRotationHorizonSeconds = hasHeadAngularVelocity
+         ? totalHorizonSeconds
+         : totalHorizonSeconds * 0.5f;
+-    float controllerRotationHorizonSeconds = totalHorizonSeconds;
+     float positionHorizonSeconds = totalHorizonSeconds * 0.5f;
+ 
+     // Issue: "look-down-moves-forward" (rotation -> translation coupling).
+@@ -456,47 +516,63 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+                                      glm::radians(35.0f)));
+     }
+ 
+-    const bool previousLeftControllerActive =
+-        (previous.packet.trackingFlags &
+-         oxr::protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE) != 0;
+-    const bool currentLeftControllerActive =
+-        (current.packet.trackingFlags &
+-         oxr::protocol::TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE) != 0;
+-    if (previousLeftControllerActive && currentLeftControllerActive)
+-    {
+-        StoreVec3(outPacket.leftControllerPos,
+-                  PredictPosition(LoadVec3(previous.packet.leftControllerPos),
+-                                  LoadVec3(current.packet.leftControllerPos),
+-                                  dtSeconds, positionHorizonSeconds, 6.0f));
+-        StoreQuat(outPacket.leftControllerRot,
+-                  PredictOrientation(LoadQuat(previous.packet.leftControllerRot),
+-                                     LoadQuat(current.packet.leftControllerRot),
+-                                     dtSeconds, controllerRotationHorizonSeconds,
+-                                     glm::radians(45.0f)));
+-    }
+-
+-    const bool previousRightControllerActive =
+-        (previous.packet.trackingFlags &
+-         oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE) != 0;
+-    const bool currentRightControllerActive =
+-        (current.packet.trackingFlags &
+-         oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE) != 0;
+-    if (previousRightControllerActive && currentRightControllerActive)
+-    {
+-        StoreVec3(outPacket.rightControllerPos,
+-                  PredictPosition(LoadVec3(previous.packet.rightControllerPos),
+-                                  LoadVec3(current.packet.rightControllerPos),
+-                                  dtSeconds, positionHorizonSeconds, 6.0f));
+-        StoreQuat(outPacket.rightControllerRot,
+-                  PredictOrientation(LoadQuat(previous.packet.rightControllerRot),
+-                                     LoadQuat(current.packet.rightControllerRot),
+-                                     dtSeconds, controllerRotationHorizonSeconds,
+-                                     glm::radians(45.0f)));
++    // The horizon counts from the use of a sample, so the sample's age comes on top. Without it the
++    // controllers jitter whenever the app and the headset run at different rates.
++    using namespace oxr::protocol;
++    const float ageSeconds = std::clamp(static_cast<float>(nowNs - current.receiveTimeNs) / 1.0e9f, 0.0f, 0.02f);
++    const float controllerHorizonSeconds = totalHorizonSeconds + ageSeconds;
++    const uint32_t flags = current.packet.trackingFlags;
++    const uint32_t activeInBoth = flags & previous.packet.trackingFlags;
++    const auto allSet = [flags](uint32_t wanted) { return (flags & wanted) == wanted; };
++    if ((activeInBoth & TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE) != 0)
++    {
++        PredictController({previous.packet.leftControllerPos, previous.packet.leftControllerRot,
++                           current.packet.leftControllerLinearVelocity, current.packet.leftControllerAngularVelocity,
++                           allSet(TRACKING_FLAG_LEFT_CONTROLLER_LINEAR_VELOCITY_VALID |
++                                  TRACKING_FLAG_LEFT_CONTROLLER_ANGULAR_VELOCITY_VALID),
++                           outPacket.leftControllerPos, outPacket.leftControllerRot,
++                           outPacket.leftControllerAimPos, outPacket.leftControllerAimRot},
++                          dtSeconds, totalHorizonSeconds, controllerHorizonSeconds);
++    }
++    if ((activeInBoth & TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE) != 0)
++    {
++        PredictController({previous.packet.rightControllerPos, previous.packet.rightControllerRot,
++                           current.packet.rightControllerLinearVelocity, current.packet.rightControllerAngularVelocity,
++                           allSet(TRACKING_FLAG_RIGHT_CONTROLLER_LINEAR_VELOCITY_VALID |
++                                  TRACKING_FLAG_RIGHT_CONTROLLER_ANGULAR_VELOCITY_VALID),
++                           outPacket.rightControllerPos, outPacket.rightControllerRot,
++                           outPacket.rightControllerAimPos, outPacket.rightControllerAimRot},
++                          dtSeconds, totalHorizonSeconds, controllerHorizonSeconds);
+     }
+ 
+     return true;
+ }
+ 
++uint32_t TrackingReceiver::MeasureDisplayRateHz() const
++{
++    std::lock_guard<std::mutex> lock(poseMutex_);
++    if (history_.size() < MaxHistorySamples)
++    {
++        return 0;
++    }
++    std::vector<int64_t> periods;
++    for (size_t i = 1; i < history_.size(); ++i)
++    {
++        periods.push_back(history_[i].packet.timestampNs - history_[i - 1].packet.timestampNs);
++    }
++    std::sort(periods.begin(), periods.end());
++    for (const uint32_t rate : {72u, 80u, 90u, 120u})
++    {
++        const auto differsBy = [rate](int64_t period) { return std::abs(static_cast<double>(period) * rate / 1.0e9 - 1.0); };
++        // Nearly all periods must agree, so a rate change in progress or missed frames give no answer.
++        if (differsBy(periods[1]) < 0.02 && differsBy(periods[periods.size() - 2]) < 0.02)
++        {
++            return rate;
++        }
++    }
++    return 0;
++}
++
+ void TrackingReceiver::SetPredictionHorizonMs(float predictionHorizonMs)
+ {
+     predictionHorizonMs_.store(std::max(predictionHorizonMs, 0.0f));
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index 93882c9..58f5b5b 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -54,6 +54,10 @@ class TrackingReceiver
+     void SetPredictionHorizonMs(float predictionHorizonMs);
+     float GetPredictionHorizonMs() const { return predictionHorizonMs_.load(); }
+ 
++    // The headset's display rate. The client stamps each packet with its frame's display time, so
++    // the steps between them are display periods. 0 when they fit no known rate.
++    uint32_t MeasureDisplayRateHz() const;
++
+     // Check if we're receiving tracking data
+     bool IsReceiving() const { return hasData_.load(); }
+     bool IsRunning() const { return running_.load(); }
+diff --git a/runtime/src/VideoEncoder.h b/runtime/src/VideoEncoder.h
+index be87963..807106b 100644
+--- a/runtime/src/VideoEncoder.h
++++ b/runtime/src/VideoEncoder.h
+@@ -154,6 +154,7 @@ class VideoEncoder
+ 
+     // Update encoding bitrate mid-stream (VideoToolbox supports this live)
+     void SetBitrate(uint32_t bitrateMbps);
++    void SetFrameRate(uint32_t fps);
+     uint32_t GetBitrateMbps() const { return bitrateMbps_; }
+     oxr::protocol::VideoCodec GetCodec() const { return codec_; }
+ 
+diff --git a/runtime/src/VideoEncoder.mm b/runtime/src/VideoEncoder.mm
+index 6c8734f..9115fea 100644
+--- a/runtime/src/VideoEncoder.mm
++++ b/runtime/src/VideoEncoder.mm
+@@ -2651,6 +2651,20 @@ void VideoEncoder::ForceKeyframe()
+     forceKeyframe_.store(true);
+ }
+ 
++// Rate control only; keyframes and snapshot waits keep the rate given to Initialize.
++void VideoEncoder::SetFrameRate(uint32_t fps)
++{
++    if (videoToolbox_.session == nullptr)
++    {
++        return;
++    }
++    const int expectedFps = static_cast<int>(std::max(fps, 1u));
++    CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &expectedFps);
++    VTSessionSetProperty((VTCompressionSessionRef)videoToolbox_.session,
++        kVTCompressionPropertyKey_ExpectedFrameRate, fpsRef);
++    CFRelease(fpsRef);
++}
++
+ void VideoEncoder::SetBitrate(uint32_t bitrateMbps)
+ {
+     if (videoToolbox_.session == nullptr || bitrateMbps == bitrateMbps_)
+diff --git a/tests/TestTrackingReceiver.cpp b/tests/TestTrackingReceiver.cpp
+index eaa2415..4733086 100644
+--- a/tests/TestTrackingReceiver.cpp
++++ b/tests/TestTrackingReceiver.cpp
+@@ -274,3 +274,86 @@ TEST_CASE("Tracking receiver keeps no sample from a client replaced while it sen
+         REQUIRE_FALSE(receiver.GetLatestPose(latest));
+     }
+ }
++
++TEST_CASE("Tracking prediction moves a controller's grip and aim as one body", "[tracking]")
++{
++    TrackingReceiver receiver;
++    receiver.SetPredictionHorizonMs(30.0f);
++    TrackingPacket first = {};
++    first.timestampNs = 1'000'000'000;
++    first.trackingFlags = TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE |
++                          TRACKING_FLAG_RIGHT_CONTROLLER_LINEAR_VELOCITY_VALID |
++                          TRACKING_FLAG_RIGHT_CONTROLLER_ANGULAR_VELOCITY_VALID;
++    first.headOrientation[3] = 1.0f;
++    first.rightControllerRot[3] = 1.0f;
++    first.rightControllerAimRot[3] = 1.0f;
++    first.rightControllerAimPos[2] = -0.1f;
++    first.rightControllerLinearVelocity[0] = 1.0f;
++    first.rightControllerAngularVelocity[1] = 5.0f;
++    TrackingPacket second = first;
++    second.timestampNs = 1'011'111'111;
++    receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&first), sizeof(first));
++    receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&second), sizeof(second));
++
++    TrackingPacket predicted = {};
++    REQUIRE(receiver.GetPredictedPose(predicted));
++    // The horizon grows with the packet's age, which is short here.
++    CHECK_THAT(predicted.rightControllerPos[0], WithinAbs(0.032f, 0.0021f));
++    const float angle = 2.0f * std::asin(predicted.rightControllerRot[1]);
++    CHECK_THAT(angle, WithinAbs(0.16f, 0.011f));
++    CHECK_THAT(predicted.rightControllerAimRot[1], WithinAbs(predicted.rightControllerRot[1], 1e-6f));
++    CHECK_THAT(predicted.rightControllerAimPos[0],
++               WithinAbs(predicted.rightControllerPos[0] - 0.1f * std::sin(angle), 1e-5f));
++    CHECK_THAT(predicted.rightControllerAimPos[2], WithinAbs(-0.1f * std::cos(angle), 1e-5f));
++}
++
++TEST_CASE("Tracking prediction leaves an unset aim pose unset", "[tracking]")
++{
++    TrackingReceiver receiver;
++    receiver.SetPredictionHorizonMs(30.0f);
++    TrackingPacket packet = {};
++    packet.trackingFlags = TRACKING_FLAG_LEFT_CONTROLLER_ACTIVE;
++    packet.headOrientation[3] = 1.0f;
++    packet.leftControllerRot[3] = 1.0f;
++    for (float w : {0.0f, 1.0f})
++    {
++        packet.leftControllerAimRot[3] = w;
++        for (int i = 0; i < 2; ++i)
++        {
++            packet.timestampNs += 10'000'000;
++            packet.leftControllerPos[0] += 0.01f;
++            receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
++        }
++        TrackingPacket predicted = {};
++        REQUIRE(receiver.GetPredictedPose(predicted));
++        CHECK(predicted.leftControllerPos[0] > packet.leftControllerPos[0]);
++        CHECK(predicted.leftControllerAimPos[0] == 0.0f);
++        CHECK(predicted.leftControllerAimRot[3] == w);
++    }
++}
++
++TEST_CASE("Tracking receiver measures the headset's display rate", "[tracking]")
++{
++    TrackingReceiver receiver;
++    TrackingPacket packet = {};
++    packet.headOrientation[3] = 1.0f;
++    const auto send = [&](int count, int64_t periodNs) {
++        for (int i = 0; i < count; ++i)
++        {
++            packet.timestampNs += periodNs;
++            receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
++        }
++    };
++    send(7, 13'888'889);
++    CHECK(receiver.MeasureDisplayRateHz() == 0);
++    send(1, 13'888'889);
++    CHECK(receiver.MeasureDisplayRateHz() == 72);
++    send(4, 11'111'111);
++    CHECK(receiver.MeasureDisplayRateHz() == 0);
++    send(8, 11'111'111);
++    CHECK(receiver.MeasureDisplayRateHz() == 90);
++    send(1, 22'222'222);
++    CHECK(receiver.MeasureDisplayRateHz() == 90);
++    send(8, 22'222'222);
++    CHECK(receiver.MeasureDisplayRateHz() == 0);
++}

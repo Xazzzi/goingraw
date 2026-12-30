@@ -1,0 +1,563 @@
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index 62a637b..a8ee329 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -6,6 +6,8 @@
+ #include <Protocol.h>
+ 
+ #include <spdlog/spdlog.h>
++#include "StatusLog.h"
++
+ #include <spdlog/sinks/stdout_color_sinks.h>
+ #include <spdlog/sinks/rotating_file_sink.h>
+ #include <chrono>
+@@ -803,12 +805,17 @@ ConfigValues Config::GetValues()
+ 
+ void Config::SetupLogging()
+ {
++    const char* verboseValue = std::getenv("OXRSYS_VERBOSE");
++    const bool verbose = verboseValue != nullptr && std::strcmp(verboseValue, "1") == 0;
+     std::vector<spdlog::sink_ptr> sinks;
++    std::vector<spdlog::sink_ptr> statusSinks;
+ 
+     // Console sink (stderr) — always active
+     auto consoleSink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
+-    consoleSink->set_level(spdlog::level::info);
++    consoleSink->set_level(verbose ? spdlog::level::info : spdlog::level::warn);
+     sinks.push_back(consoleSink);
++    auto statusSink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
++    statusSinks.push_back(statusSink);
+ 
+     // File sink — optional, rotating 5MB with 2 backups
+     if (values_.fileLogging)
+@@ -818,8 +825,9 @@ void Config::SetupLogging()
+             std::filesystem::create_directories(std::filesystem::path(logFilePath).parent_path());
+             auto fileSink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                 logFilePath, 5 * 1024 * 1024, 2);
+-            fileSink->set_level(spdlog::level::debug);
++            fileSink->set_level(verbose ? spdlog::level::debug : spdlog::level::info);
+             sinks.push_back(fileSink);
++            statusSinks.push_back(fileSink);
+         }
+         catch (const spdlog::spdlog_ex& ex)
+         {
+@@ -834,6 +842,10 @@ void Config::SetupLogging()
+     logger->set_level(spdlog::level::debug);
+     logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
+     spdlog::set_default_logger(logger);
++    statusSink->set_pattern("vr: %v");
++    spdlog::drop(oxrsys::StatusLoggerName);
++    spdlog::register_logger(
++        std::make_shared<spdlog::logger>(oxrsys::StatusLoggerName, statusSinks.begin(), statusSinks.end()));
+     spdlog::flush_every(std::chrono::seconds(1));
+ 
+     spdlog::info("OXRSys Runtime starting (config from {})", configFilePath);
+diff --git a/runtime/src/EntryPoint.cpp b/runtime/src/EntryPoint.cpp
+index 32d4625..b969965 100644
+--- a/runtime/src/EntryPoint.cpp
++++ b/runtime/src/EntryPoint.cpp
+@@ -4054,7 +4054,7 @@ extern "C"
+         runtimeRequest->runtimeApiVersion = XR_CURRENT_API_VERSION;
+         runtimeRequest->getInstanceProcAddr = OxrGetInstanceProcAddr;
+ 
+-        spdlog::info("OXRSys: Runtime negotiation successful");
++        spdlog::debug("OXRSys: Runtime negotiation successful");
+         return XR_SUCCESS;
+     }
+ }
+diff --git a/runtime/src/InputManager.cpp b/runtime/src/InputManager.cpp
+index a836d16..6e320b6 100644
+--- a/runtime/src/InputManager.cpp
++++ b/runtime/src/InputManager.cpp
+@@ -230,9 +230,10 @@ glm::quat InputManager::GetHeadRotation() const
+     return headQuat_;
+ }
+ 
+-void InputManager::Update(float deltaTime)
++void InputManager::Update(float deltaTime, XrTime frameTime)
+ {
+     (void)deltaTime;
++    frameTimes_ = {frameTime, frameTimes_[0], frameTimes_[1]};
+     if (trackingReceiver_ != nullptr && trackingReceiver_->IsReceiving())
+     {
+         UpdateFromStreaming();
+@@ -242,10 +243,14 @@ void InputManager::Update(float deltaTime)
+ void InputManager::UpdateFromStreaming()
+ {
+     oxr::protocol::TrackingPacket packet;
+-    if (!trackingReceiver_->GetPredictedPose(packet) &&
+-        !trackingReceiver_->GetLatestPose(packet))
++    oxr::protocol::TrackingPacket newest;
++    if (!trackingReceiver_->GetPredictedPose(packet, &newest))
+     {
+-        return;
++        if (!trackingReceiver_->GetLatestPose(packet))
++        {
++            return;
++        }
++        newest = packet;
+     }
+ 
+     // Apply head pose from headset tracking — store quaternion directly
+@@ -294,8 +299,20 @@ void InputManager::UpdateFromStreaming()
+                      packet.trackingFlags);
+     }
+ 
++    const auto storeNewest = [this](Hand hand, const float* gripPos, const float* gripRot,
++                                    const float* aimPos, const float* aimRot) {
++        const auto toPose = [](const float* p, const float* q) {
++            return XrPosef{{q[0], q[1], q[2], q[3]}, {p[0], p[1], p[2]}};
++        };
++        const bool unsetAim = IsUnsetAimPose({aimPos[0], aimPos[1], aimPos[2]},
++                                             {aimRot[3], aimRot[0], aimRot[1], aimRot[2]});
++        newestGrip_[HandIndex(hand)] = toPose(gripPos, gripRot);
++        newestAim_[HandIndex(hand)] = unsetAim ? newestGrip_[HandIndex(hand)] : toPose(aimPos, aimRot);
++    };
+     if (leftControllerActive)
+     {
++        storeNewest(Hand::Left, newest.leftControllerPos, newest.leftControllerRot,
++                    newest.leftControllerAimPos, newest.leftControllerAimRot);
+         leftControllerPos_ = glm::vec3(packet.leftControllerPos[0],
+                                        packet.leftControllerPos[1],
+                                        packet.leftControllerPos[2]);
+@@ -313,6 +330,8 @@ void InputManager::UpdateFromStreaming()
+     }
+     if (rightControllerActive)
+     {
++        storeNewest(Hand::Right, newest.rightControllerPos, newest.rightControllerRot,
++                    newest.rightControllerAimPos, newest.rightControllerAimRot);
+         rightControllerPos_ = glm::vec3(packet.rightControllerPos[0],
+                                         packet.rightControllerPos[1],
+                                         packet.rightControllerPos[2]);
+@@ -388,7 +407,7 @@ void InputManager::UpdateFromStreaming()
+     static uint32_t streamLogCounter = 0;
+     if (++streamLogCounter % 270 == 0) // ~3 seconds
+     {
+-        spdlog::info("InputManager: streaming pos=({:.3f}, {:.3f}, {:.3f}) "
++        spdlog::debug("InputManager: streaming pos=({:.3f}, {:.3f}, {:.3f}) "
+                       "L=({:.3f},{:.3f},{:.3f}) R=({:.3f},{:.3f},{:.3f}) "
+                       "trig={:.2f}/{:.2f} grip={:.2f}/{:.2f} btn=0x{:x} flags=0x{:x}",
+                       headPosition_.x, headPosition_.y, headPosition_.z,
+@@ -397,7 +416,7 @@ void InputManager::UpdateFromStreaming()
+                       leftTrigger_, rightTrigger_, leftGripValue_, rightGripValue_,
+                       buttonState_, packet.trackingFlags);
+         // Quaternion diagnostics: head vs left controller (received, as glm w,x,y,z).
+-        spdlog::info("InputManager: quat head=(x{:.3f} y{:.3f} z{:.3f} w{:.3f}) "
++        spdlog::debug("InputManager: quat head=(x{:.3f} y{:.3f} z{:.3f} w{:.3f}) "
+                       "Lctrl=(x{:.3f} y{:.3f} z{:.3f} w{:.3f})",
+                       headQuat_.x, headQuat_.y, headQuat_.z, headQuat_.w,
+                       leftControllerRot_.x, leftControllerRot_.y,
+@@ -1111,7 +1130,7 @@ XrPosef InputManager::GetPoseComponent(Hand hand, const std::string& componentPa
+ }
+ 
+ XrPosef InputManager::GetPoseComponentForProfile(Hand hand, const std::string& componentPath,
+-                                                 const std::string& profilePath) const
++                                                 const std::string& profilePath, bool newest) const
+ {
+     const auto& automation = GetAutomationState(hand);
+     auto poseIt = automation.poseStates.find(componentPath);
+@@ -1134,6 +1153,10 @@ XrPosef InputManager::GetPoseComponentForProfile(Hand hand, const std::string& c
+         }
+         // grip and aim poses differ (~45-60° on Touch); return each from the client's distinct
+         // streamed pose so games placing content from aim/pose aren't tilted by the grip offset.
++        if (newest && IsStreaming())
++        {
++            return componentPath == "aim/pose" ? newestAim_[HandIndex(hand)] : newestGrip_[HandIndex(hand)];
++        }
+         return (componentPath == "aim/pose") ? GetControllerAimPose(hand)
+                                              : GetControllerPose(hand);
+     }
+diff --git a/runtime/src/InputManager.h b/runtime/src/InputManager.h
+index 0c31aaa..97fb5c9 100644
+--- a/runtime/src/InputManager.h
++++ b/runtime/src/InputManager.h
+@@ -5,6 +5,7 @@
+ #include <openxr/openxr.h>
+ #include <glm/glm.hpp>
+ #include <glm/gtc/quaternion.hpp>
++#include <algorithm>
+ #include <array>
+ #include <string>
+ #include <unordered_map>
+@@ -42,7 +43,15 @@ class InputManager
+     bool IsStreaming() const { return trackingReceiver_ != nullptr; }
+ 
+     // Per-frame update
+-    void Update(float deltaTime);
++    // frameTime is the frame's predicted display time.
++    void Update(float deltaTime, XrTime frameTime = 0);
++
++    // Whether a controller located at this time gets its newest received pose, without prediction.
++    // A frame's display time equals the end of its wait, so recent ones count as the future.
++    bool WantsNewestPose(XrTime time, XrTime now) const
++    {
++        return time <= now && std::find(frameTimes_.begin(), frameTimes_.end(), time) == frameTimes_.end();
++    }
+ 
+     // Head pose
+     XrPosef GetHeadPose() const;
+@@ -91,7 +100,8 @@ class InputManager
+     XrVector2f GetVector2fComponentForProfile(Hand hand, const std::string& componentPath,
+                                               const std::string& profilePath) const;
+     XrPosef GetPoseComponentForProfile(Hand hand, const std::string& componentPath,
+-                                       const std::string& profilePath) const;
++                                       const std::string& profilePath,
++                                       bool newest = false) const;
+     XrSpaceVelocity GetPoseVelocityForProfile(Hand hand, const std::string& componentPath,
+                                              const std::string& profilePath) const;
+     void SetStreamingClientName(const std::string& clientName);
+@@ -174,6 +184,9 @@ class InputManager
+     std::string streamingControllerProfile_;
+ 
+     // Controller positions (world space offsets)
++    std::array<XrTime, 3> frameTimes_ = {}; // newest first
++    XrPosef newestGrip_[2] = {{{0, 0, 0, 1}, {-0.2f, 1.3f, -0.4f}}, {{0, 0, 0, 1}, {0.2f, 1.3f, -0.4f}}};
++    XrPosef newestAim_[2] = {newestGrip_[0], newestGrip_[1]};
+     glm::vec3 leftControllerPos_ = {-0.2f, 1.3f, -0.4f};
+     glm::vec3 rightControllerPos_ = {0.2f, 1.3f, -0.4f};
+     glm::vec3 leftControllerAimPos_ = {-0.2f, 1.3f, -0.4f};
+diff --git a/runtime/src/Session.cpp b/runtime/src/Session.cpp
+index dd55bb4..e4d28b2 100644
+--- a/runtime/src/Session.cpp
++++ b/runtime/src/Session.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MPL-2.0
+ 
+ #include "Session.h"
++#include "StatusLog.h"
+ #include "CompositionLayerAlpha.h"
+ #include "CompositionOverlay.h"
+ #include "Config.h"
+@@ -203,6 +204,13 @@ XrTime Session::GetCurrentTime() const
+             .count());
+ }
+ 
++XrTime Session::GetMonotonicTime() const
++{
++    struct timespec now = {};
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return static_cast<XrTime>(now.tv_sec * oxrsys::kNsPerSecond + now.tv_nsec - monoStartNs_);
++}
++
+ XrResult Session::TimespecToXrTime(const struct timespec& ts, XrTime& time) const
+ {
+     // XrTime == steady_clock::now() - startTime_, and CLOCK_MONOTONIC advances in
+@@ -595,7 +603,9 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState*
+             variance /= intervalSamplesMs.size();
+             double stddev = std::sqrt(variance);
+             auto mm = std::minmax_element(intervalSamplesMs.begin(), intervalSamplesMs.end());
+-            spdlog::info("OXRSys: Session::WaitFrame pacing target={}Hz ({:.2f}ms) "
++            static oxrsys::StatisticsLevel level;
++            spdlog::log(level.Next(*mm.second > 2000.0 / targetRefreshHz),
++                         "OXRSys: Session::WaitFrame pacing target={}Hz ({:.2f}ms) "
+                          "actual mean={:.2f}ms stddev={:.2f}ms min/max={:.2f}/{:.2f}ms (n={})",
+                          targetRefreshHz,
+                          std::chrono::duration<double, std::milli>(targetFrameTime).count(),
+@@ -608,13 +618,13 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState*
+     auto dt = std::chrono::duration<float>(now - lastFrameTime_).count();
+     lastFrameTime_ = now;
+ 
++    auto displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now - startTime_).count();
++
+     // Update input
+-    inputManager_->Update(dt);
++    inputManager_->Update(dt, static_cast<XrTime>(displayTime));
+     XrExtent2Df bounds = {};
+     GetStageBounds(&bounds);
+ 
+-    auto displayTime = std::chrono::duration_cast<std::chrono::nanoseconds>(now - startTime_).count();
+-
+     frameState->type = XR_TYPE_FRAME_STATE;
+     frameState->predictedDisplayTime = static_cast<XrTime>(displayTime);
+     frameState->predictedDisplayPeriod = static_cast<XrDuration>(targetFrameTime.count());
+@@ -840,7 +850,7 @@ XrResult Session::EndFrame(const XrFrameEndInfo* frameEndInfo)
+         if (Clock::now() - lastLogTime >= std::chrono::seconds(1))
+         {
+             SessionMetricSummary summary = SummarizeSessionSamples(enqueueSamples);
+-            spdlog::info("OXRSys: Session::EndFrame streaming enqueue avg/p95 = {:.3f}/{:.3f}ms (n={})",
++            spdlog::debug("OXRSys: Session::EndFrame streaming enqueue avg/p95 = {:.3f}/{:.3f}ms (n={})",
+                           summary.average, summary.p95, summary.count);
+             enqueueSamples.clear();
+             lastLogTime = Clock::now();
+@@ -1437,7 +1447,7 @@ XrResult Session::CreateReferenceSpace(const XrReferenceSpaceCreateInfo* createI
+         createInfo->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL ? "LOCAL" :
+         createInfo->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR ? "LOCAL_FLOOR" :
+         createInfo->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_STAGE ? "STAGE" : "UNKNOWN";
+-    spdlog::info("Session: game created reference space {} (offsetInSpace y={:.3f}), "
++    spdlog::debug("Session: game created reference space {} (offsetInSpace y={:.3f}), "
+                  "stage_height_offset_m={:.3f}",
+                  spaceName, createInfo->poseInReferenceSpace.position.y,
+                  Config::Get().GetValues().stageHeightOffsetM);
+diff --git a/runtime/src/Session.h b/runtime/src/Session.h
+index da7a0c1..e057187 100644
+--- a/runtime/src/Session.h
++++ b/runtime/src/Session.h
+@@ -101,6 +101,8 @@ class Session
+     }
+ 
+     XrTime GetCurrentTime() const;
++    // Now on the clock of TimespecToXrTime, which can drift from steady_clock.
++    XrTime GetMonotonicTime() const;
+     // XR_KHR_convert_timespec_time helpers. CLOCK_MONOTONIC is captured at the
+     // same instant startTime_ is set (monoStartNs_), so XrTime == mono_ns -
+     // monoStartNs_ and the mapping is a pure offset consistent with GetCurrentTime().
+diff --git a/runtime/src/Space.cpp b/runtime/src/Space.cpp
+index 0a30588..99cd039 100644
+--- a/runtime/src/Space.cpp
++++ b/runtime/src/Space.cpp
+@@ -96,8 +96,8 @@ struct LocatedWorldPose
+     XrSpaceVelocity velocity = {XR_TYPE_SPACE_VELOCITY};
+ };
+ 
+-// Compute world pose of a space.
+-static LocatedWorldPose GetWorldPose(const Space* space, const InputManager& inputManager)
++// Compute world pose of a space. newest skips the prediction of controllers.
++static LocatedWorldPose GetWorldPose(const Space* space, const InputManager& inputManager, bool newest = false)
+ {
+     LocatedWorldPose result{};
+     result.pose.orientation = {0, 0, 0, 1};
+@@ -158,7 +158,7 @@ static LocatedWorldPose GetWorldPose(const Space* space, const InputManager& inp
+         {
+             InputManager::Hand hand = HandFromBindingPath(poseBindingPath);
+             result.pose = inputManager.GetPoseComponentForProfile(
+-                hand, ComponentFromBindingPath(poseBindingPath), poseProfilePath);
++                hand, ComponentFromBindingPath(poseBindingPath), poseProfilePath, newest);
+             if (space->GetSession()->HasTrackingConnection())
+             {
+                 result.velocity = inputManager.GetPoseVelocityForProfile(
+@@ -239,8 +239,9 @@ XrResult Space::LocateSpace(Space* baseSpace, XrTime time, XrSpaceLocation* loca
+ 
+     const InputManager& inputManager = session_->GetInputManager();
+ 
+-    LocatedWorldPose thisPose = GetWorldPose(this, inputManager);
+-    LocatedWorldPose basePose = baseSpace == this ? thisPose : GetWorldPose(baseSpace, inputManager);
++    const bool newest = inputManager.WantsNewestPose(time, session_->GetMonotonicTime());
++    LocatedWorldPose thisPose = GetWorldPose(this, inputManager, newest);
++    LocatedWorldPose basePose = baseSpace == this ? thisPose : GetWorldPose(baseSpace, inputManager, newest);
+     if (type_ == Type::Reference && baseSpace->GetType() == Type::Reference &&
+         referenceSpaceType_ == baseSpace->GetReferenceSpaceType())
+     {
+diff --git a/runtime/src/StatusLog.h b/runtime/src/StatusLog.h
+new file mode 100644
+index 0000000..343b21e
+--- /dev/null
++++ b/runtime/src/StatusLog.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <spdlog/spdlog.h>
++
++#include <memory>
++
++namespace oxrsys
++{
++
++inline constexpr const char* StatusLoggerName = "status";
++
++// For the few lines that belong on a quiet terminal. They also go to the log file.
++inline std::shared_ptr<spdlog::logger> StatusLog()
++{
++    auto logger = spdlog::get(StatusLoggerName);
++    return logger ? logger : spdlog::default_logger();
++}
++
++// Statistics come every second. The log file gets every tenth line and the notable ones.
++class StatisticsLevel
++{
++public:
++    spdlog::level::level_enum Next(bool notable)
++    {
++        return count_++ % 10 == 0 || notable ? spdlog::level::info : spdlog::level::debug;
++    }
++
++private:
++    uint32_t count_ = 0;
++};
++
++} // namespace oxrsys
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index c761385..6e97a0c 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -5,6 +5,7 @@
+ #include "ClientLiveness.h"
+ #include "Config.h"
+ #include "RuntimePlatform.h"
++#include "StatusLog.h"
+ #include "RuntimeSockets.h"
+ #include "RuntimeStatus.h"
+ #include "StreamingTransportPolicy.h"
+@@ -1660,7 +1661,12 @@ void StreamingServer::EncodeThread()
+                         server->clientRenderPoseFallbacksDelta_.load();
+                     RuntimeStatus::SetStreamingStats(stats);
+ 
+-                    spdlog::info(
++                    static oxrsys::StatisticsLevel level;
++                    static uint32_t loggedEncoderDrops = 0;
++                    const bool lossy = encoderDrops != loggedEncoderDrops || replacedFrames != 0 ||
++                                       videoSendDrops != 0 || videoTcpFailures != 0;
++                    loggedEncoderDrops = encoderDrops;
++                    spdlog::log(level.Next(lossy),
+                         "StreamingServer: encode queue(avg/p95={:.2f}/{:.2f}ms) gpu({:.2f}/{:.2f}) "
+                         "submit({:.3f}/{:.3f}) callback({:.2f}/{:.2f}) total({:.2f}/{:.2f}) "
+                         "replaced={} encDrops={} keyframeReq={} depthMax={} sendDepth={} sendDrops={} "
+@@ -1715,7 +1721,7 @@ void StreamingServer::EncodeThread()
+         static uint32_t logFrameCounter = 0;
+         if (++logFrameCounter <= 5 || logFrameCounter % 300 == 0)
+         {
+-            spdlog::info("StreamingServer: queued frame #{} encodeSubmitted={} queueWait={:.2f}ms inflight={}",
++            spdlog::debug("StreamingServer: queued frame #{} encodeSubmitted={} queueWait={:.2f}ms inflight={}",
+                           submittedFrameIndex, encoded, queueWaitMs, encoder->GetInFlightFrameCount());
+         }
+     }
+@@ -1955,6 +1961,9 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+                                       usbNetworkClient ? "USB network" : "WiFi",
+                                       clientName, clientIp_, clientPort_, negotiatedRefresh,
+                                       VideoCodecName(selectedCodec), backendCapabilities.backendName);
++                        oxrsys::StatusLog()->info("{} connected over the network, {}x{} per eye at {} Hz",
++                                                  clientName, layoutState.encodedWidth / 2,
++                                                  layoutState.encodedHeight, negotiatedRefresh);
+                         RuntimeStatus::SetStreaming(usbNetworkClient ? "usb_ncm" : "wifi", clientName);
+                         break;
+                     }
+@@ -2215,6 +2224,9 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
+                                       clientName, negotiatedRefresh,
+                                       VideoCodecName(selectedCodec), backendCapabilities.backendName);
++                        oxrsys::StatusLog()->info("{} connected over USB, {}x{} per eye at {} Hz", clientName,
++                                                  layoutState.encodedWidth / 2, layoutState.encodedHeight,
++                                                  negotiatedRefresh);
+                         RuntimeStatus::SetStreaming("usb_adb", clientName);
+                         break;
+                     }
+@@ -2282,6 +2294,7 @@ void StreamingServer::HandleClientDisconnect()
+     {
+         return;
+     }
++    oxrsys::StatusLog()->info("headset disconnected");
+     if (trackingReceiver_ != nullptr)
+     {
+         trackingReceiver_->SetClientAddress(0);
+@@ -2441,7 +2454,9 @@ void StreamingServer::HandleLatencyReport(const oxr::protocol::LatencyReport& re
+     auto now = Clock::now();
+     if (now - lastLogTime >= std::chrono::seconds(1))
+     {
+-        spdlog::info("StreamingServer: client latency receive->submit={:.2f}ms decode={:.2f}ms compositor={:.2f}ms total={:.2f}ms displayedAge={:.2f}ms reproj={} stale={} poseFallbacks={} horizon={:.2f}ms bitrate={}Mbps",
++        static oxrsys::StatisticsLevel level;
++        spdlog::log(level.Next(report.staleFrameReuses >= 10),
++                      "StreamingServer: client latency receive->submit={:.2f}ms decode={:.2f}ms compositor={:.2f}ms total={:.2f}ms displayedAge={:.2f}ms reproj={} stale={} poseFallbacks={} horizon={:.2f}ms bitrate={}Mbps",
+                       report.receiveToDecoderSubmitMs,
+                       report.decodeLatencyMs,
+                       report.compositorLatencyMs,
+@@ -2466,7 +2481,7 @@ void StreamingServer::FollowDisplayRate()
+     {
+         return;
+     }
+-    spdlog::info("StreamingServer: headset display runs at {}Hz, stream changes from {}Hz", measured, current);
++    oxrsys::StatusLog()->info("headset display runs at {} Hz, stream changes from {} Hz", measured, current);
+     targetRefreshRateHz_.store(measured);
+     std::lock_guard<std::mutex> lock(encoderMutex_);
+     if (encoder_ != nullptr)
+diff --git a/runtime/src/TrackingReceiver.cpp b/runtime/src/TrackingReceiver.cpp
+index 6df7375..db332a8 100644
+--- a/runtime/src/TrackingReceiver.cpp
++++ b/runtime/src/TrackingReceiver.cpp
+@@ -406,7 +406,8 @@ bool TrackingReceiver::GetFreshPose(oxr::protocol::TrackingPacket& outPacket) co
+     return true;
+ }
+ 
+-bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket) const
++bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
++                                        oxr::protocol::TrackingPacket* newest) const
+ {
+     if (!hasData_.load())
+     {
+@@ -420,6 +421,10 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+     }
+ 
+     outPacket = history_.back().packet;
++    if (newest != nullptr)
++    {
++        *newest = outPacket;
++    }
+     if (history_.size() < 2)
+     {
+         return true;
+@@ -484,7 +489,7 @@ bool TrackingReceiver::GetPredictedPose(oxr::protocol::TrackingPacket& outPacket
+         // Diagnostic evidence for the coupling fix: reported linear/angular speed,
+         // the scaled head position horizon, and the resulting predicted forward
+         // displacement (what previously overshot as "world moves when I look").
+-        spdlog::info("TrackingReceiver: prediction horizon={:.1f}ms head_ang_vel={} "
++        spdlog::debug("TrackingReceiver: prediction horizon={:.1f}ms head_ang_vel={} "
+                      "ang_speed={:.2f}rad/s lin_speed={:.3f}m/s pos_horizon={:.2f}ms "
+                      "(scale={:.2f}) predicted_disp={:.1f}mm reordered_dropped={}",
+                      horizonMs, hasHeadAngularVelocity ? "yes" : "no", headAngularSpeed,
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index 58f5b5b..fd982a5 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -37,7 +37,9 @@ class TrackingReceiver
+     // Get the latest tracking data (thread-safe)
+     bool GetLatestPose(oxr::protocol::TrackingPacket& outPacket) const;
+     bool GetFreshPose(oxr::protocol::TrackingPacket& outPacket) const;
+-    bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket) const;
++    // newest receives the sample that the prediction started from, as it arrived.
++    bool GetPredictedPose(oxr::protocol::TrackingPacket& outPacket,
++                          oxr::protocol::TrackingPacket* newest = nullptr) const;
+ 
+     // Inject a tracking packet from TCP (USB mode) — same effect as receiving via UDP
+     void InjectPacket(const uint8_t* data, size_t size);
+diff --git a/tests/TestInputManager.cpp b/tests/TestInputManager.cpp
+index 24a6dab..92b93ab 100644
+--- a/tests/TestInputManager.cpp
++++ b/tests/TestInputManager.cpp
+@@ -1033,3 +1033,47 @@ TEST_CASE("TrackingReceiver — a new client's clock is not ordered behind the l
+         CHECK(latest.timestampNs == nextClient.timestampNs);
+     }
+ }
++
++TEST_CASE("InputManager gives the newest controller pose for the current time", "[input][prediction]")
++{
++    TrackingReceiver receiver;
++    receiver.SetPredictionHorizonMs(30.0f);
++    oxr::protocol::TrackingPacket packet = {};
++    packet.trackingFlags = oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ACTIVE |
++                           oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_LINEAR_VELOCITY_VALID |
++                           oxr::protocol::TRACKING_FLAG_RIGHT_CONTROLLER_ANGULAR_VELOCITY_VALID;
++    packet.headOrientation[3] = 1.0f;
++    packet.rightControllerRot[3] = 1.0f;
++    packet.rightControllerAimRot[3] = 1.0f;
++    packet.rightControllerAimPos[2] = -0.1f;
++    packet.rightControllerLinearVelocity[0] = 1.0f;
++    for (int i = 0; i < 2; ++i)
++    {
++        packet.timestampNs += 11'111'111;
++        receiver.InjectPacket(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
++    }
++    InputManager im;
++    im.SetTrackingReceiver(&receiver);
++    constexpr XrTime frame = 1'000'000'000;
++    constexpr XrTime period = 11'111'111;
++    for (int i = 0; i < 4; ++i)
++    {
++        im.Update(0.0f, frame + i * period);
++    }
++    constexpr XrTime now = frame + 3 * period + 50'000;
++    CHECK(im.WantsNewestPose(now, now));
++    CHECK(im.WantsNewestPose(now - 1'000, now));
++    CHECK_FALSE(im.WantsNewestPose(now + 1, now));
++    // The display times of the last three frames stay predicted, an older one does not.
++    CHECK_FALSE(im.WantsNewestPose(frame + 3 * period, now));
++    CHECK_FALSE(im.WantsNewestPose(frame + period, now));
++    CHECK(im.WantsNewestPose(frame, now));
++    for (const char* component : {"grip/pose", "aim/pose"})
++    {
++        const auto x = [&](bool newest) {
++            return im.GetPoseComponentForProfile(InputManager::Hand::Right, component, "", newest).position.x;
++        };
++        CHECK(x(false) > 0.029f);
++        CHECK(x(true) == 0.0f);
++    }
++}

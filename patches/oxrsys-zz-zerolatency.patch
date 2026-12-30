@@ -1,0 +1,93 @@
+diff --git a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp b/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
+index fad3fb4..c4a74c5 100644
+--- a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
++++ b/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
+@@ -7,6 +7,7 @@
+ #include <android/native_window.h>
+ #include <algorithm>
+ #include <chrono>
++#include <cstdint>
+ #include <cstring>
+ #include <media/NdkMediaFormat.h>
+ #include <Protocol.h>
+@@ -144,8 +145,10 @@ bool VideoDecoder::Initialize(uint32_t width, uint32_t height, uint32_t maxWidth
+         // Decode order equals display order only because the host encoders disable frame
+         // reordering (kVTCompressionPropertyKey_AllowFrameReordering = false).
+         AMediaFormat_setInt32(format, "vendor.qti-ext-dec-picture-order.enable", 1);
+-        AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
+     }
++    AMediaFormat_setInt32(format, "vendor.qti-ext-dec-low-latency.enable", 1);
++    // as fast as the decoder can clock, so that a frame is not decoded at leisure
++    AMediaFormat_setInt32(format, "operating-rate", INT16_MAX);
+     AMediaFormat_setInt32(format, "priority", 0); // realtime
+ 
+     // Configure with the AImageReader's surface as output
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index af659a1..8e15b7c 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -495,6 +495,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.encoderPreset = value;
+             }
+         }
++        else if (key == "low_latency_rate_control")
++        {
++            values.lowLatencyRateControl = ParseBool(value, known);
++        }
+         else if (key == "encoder_10bit")
+         {
+             values.encoder10Bit = ParseBool(value, known);
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 6300138..864ead2 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -24,6 +24,7 @@ struct ConfigValues
+     uint32_t keyframeIntervalSec = 2; // Seconds between forced keyframes
+     std::string videoCodec = "h265"; // "h265", "h264", "auto"
+     std::string encoderPreset = "balanced"; // "quality", "balanced", "speed"
++    bool lowLatencyRateControl = false; // VideoToolbox's mode; it halved the stream rate on an M4 Pro
+     bool encoder10Bit = false;      // Encode HEVC Main10 for capable H.265 clients
+     // send_pacing_ms: spread each encoded frame's UDP packets evenly over this many ms instead
+     // of handing them to the socket as one burst (an AP queue under contention drops a burst's
+diff --git a/runtime/src/VideoEncoder.mm b/runtime/src/VideoEncoder.mm
+index 45e3407..3e01800 100644
+--- a/runtime/src/VideoEncoder.mm
++++ b/runtime/src/VideoEncoder.mm
+@@ -1107,17 +1107,26 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
+     };
+ 
+     VTCompressionSessionRef compressionSession = nullptr;
+-    OSStatus status = VTCompressionSessionCreate(
+-        kCFAllocatorDefault,
+-        width,
+-        frameHeight_,
+-        VideoToolboxCodecType(codec_),
+-        (__bridge CFDictionaryRef)encoderSpec,
+-        nullptr,
+-        kCFAllocatorDefault,
+-        CompressionOutputCallback,
+-        nullptr,
+-        &compressionSession);
++    auto create = [&](NSDictionary* spec) {
++        return VTCompressionSessionCreate(kCFAllocatorDefault, width, frameHeight_,
++            VideoToolboxCodecType(codec_), (__bridge CFDictionaryRef)spec, nullptr,
++            kCFAllocatorDefault, CompressionOutputCallback, nullptr, &compressionSession);
++    };
++    OSStatus status = noErr + 1;
++    bool lowLatency = false;
++    if (initialConfig.lowLatencyRateControl && hardwareInProcess && !forceSoftware)
++    {
++        NSMutableDictionary* lowLatencySpec = [[encoderSpec mutableCopy] autorelease];
++        lowLatencySpec[(NSString*)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
++        status = create(lowLatencySpec);
++        lowLatency = status == noErr;
++        if (!lowLatency)
++            spdlog::warn("VideoEncoder: no low-latency rate control for {} ({})",
++                         VideoCodecName(codec_), status);
++    }
++    if (!lowLatency)
++        status = create(encoderSpec);
++    spdlog::info("VideoEncoder: low-latency rate control {}", lowLatency ? "on" : "off");
+     if (status != noErr && hardwareInProcess)
+     {
+         // The query promised a hardware encoder and the create still refused it.

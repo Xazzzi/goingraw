@@ -1,0 +1,470 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e1aa803..dbe0308 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -189,6 +189,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestStreamingReconfigure.cpp
+     tests/TestFramePhaseLock.cpp
+     tests/TestFrameSizes.cpp
++    tests/TestKeyframeSchedule.cpp
+     tests/TestSnapshotLeasePool.cpp
+     tests/TestSnapshotWaitPolicy.cpp
+     tests/TestSwapchainCreateValidation.cpp
+diff --git a/runtime/encoder_helper/EncoderKeyframeLimit.h b/runtime/encoder_helper/EncoderKeyframeLimit.h
+new file mode 100644
+index 0000000..03feb8c
+--- /dev/null
++++ b/runtime/encoder_helper/EncoderKeyframeLimit.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#import <VideoToolbox/VideoToolbox.h>
++
++#include <cstdint>
++
++namespace oxrsys::encoder_keyframes
++{
++
++// The runtime times the keyframes (KeyframeSchedule.h); the encoder adds one only if none came for two intervals.
++// The limit is in seconds only: a count of frames is wrong once the stream's rate changes.
++inline void ApplyLimit(VTCompressionSessionRef session, uint32_t intervalSec)
++{
++    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(INT32_MAX));
++    VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
++                         (__bridge CFNumberRef)@(2.0 * intervalSec));
++}
++
++} // namespace oxrsys::encoder_keyframes
+diff --git a/runtime/encoder_helper/main.mm b/runtime/encoder_helper/main.mm
+index 9322cd4..5c81c61 100644
+--- a/runtime/encoder_helper/main.mm
++++ b/runtime/encoder_helper/main.mm
+@@ -21,6 +21,7 @@
+ 
+ #define OXRSYS_ENC_IPC_WANT_MACH 1
+ #include "EncoderHelperIpc.h"
++#include "EncoderKeyframeLimit.h"
+ #include "EncoderSessionColor.h"
+ 
+ #import <CoreMedia/CoreMedia.h>
+@@ -488,12 +489,7 @@ InitStatus CreateSession()
+     NSArray* limits = @[ @(peakBytesPerSecond), @(1.0) ];
+     VTSessionSetProperty(s, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+ 
+-    int32_t keyInterval = (int32_t)(g.keyframeIntervalSec * (g.fps > 0 ? g.fps : 1));
+-    SetNumberProp(s, kVTCompressionPropertyKey_MaxKeyFrameInterval, keyInterval);
+-    double keyDur = (double)g.keyframeIntervalSec;
+-    CFNumberRef durRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &keyDur);
+-    VTSessionSetProperty(s, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, durRef);
+-    CFRelease(durRef);
++    oxrsys::encoder_keyframes::ApplyLimit(s, g.keyframeIntervalSec);
+ 
+     SetNumberProp(s, kVTCompressionPropertyKey_ExpectedFrameRate, (int32_t)(g.fps > 0 ? g.fps : 1));
+     SetNumberProp(s, kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
+diff --git a/runtime/src/KeyframeSchedule.h b/runtime/src/KeyframeSchedule.h
+new file mode 100644
+index 0000000..256a427
+--- /dev/null
++++ b/runtime/src/KeyframeSchedule.h
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <mutex>
++
++namespace oxrsys
++{
++
++// Decides which frames to encode as keyframes: on request, and one interval after the last keyframe that came out.
++// Times are the frames' own timestamps, so the interval holds when the stream's rate changes.
++class KeyframeSchedule
++{
++public:
++    // A forced frame that has not come back after this long counts as lost.
++    static constexpr int64_t kRetryNs = 250'000'000;
++
++    // A new stream begins; its first frame is a keyframe.
++    void Restart()
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        requested_ = true;
++        forcedNs_ = lastNs_ = 0;
++    }
++
++    void Request()
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        requested_ = true;
++    }
++
++    // Whether to force this frame. True must be followed by a call of Finished for it.
++    bool Take(int64_t timestampNs, int64_t intervalNs)
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        const bool due = forcedNs_ != 0 ? timestampNs - forcedNs_ >= kRetryNs : timestampNs - lastNs_ >= intervalNs;
++        if (!requested_ && !due)
++        {
++            return false;
++        }
++        requested_ = false;
++        forcedNs_ = timestampNs;
++        return true;
++    }
++
++    // Every encoded or dropped frame, whether forced or not.
++    void Finished(int64_t timestampNs, bool keyframe)
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (keyframe)
++        {
++            lastNs_ = std::max(lastNs_, timestampNs);
++        }
++        if (timestampNs == forcedNs_)
++        {
++            forcedNs_ = 0;
++            requested_ = requested_ || !keyframe;
++        }
++    }
++
++private:
++    std::mutex mutex_;
++    bool requested_ = true;
++    int64_t forcedNs_ = 0; // the forced frame still being encoded, or 0
++    int64_t lastNs_ = 0;
++};
++
++} // namespace oxrsys
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 2969deb..3069120 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -1435,10 +1435,7 @@ void StreamingServer::EncodeThread()
+         double queueWaitMs = (double)(SteadyClockNowNs() - frame.timestampNs) / 1.0e6;
+         telemetry->queueWaitMs.Add(queueWaitMs);
+ 
+-        uint32_t currentRefreshHz = std::max(targetRefreshRateHz_.load(), 1u);
+         const ConfigValues config = Config::Get().GetValues();
+-        uint32_t keyframeFrames = std::max(config.keyframeIntervalSec * currentRefreshHz, 1u);
+-        bool forceKeyframe = frame.frameIndex < 5 || (frame.frameIndex % keyframeFrames == 0);
+ 
+         std::shared_ptr<VideoEncoder> encoder;
+         std::shared_ptr<CallbackAccess> callbackAccess;
+@@ -1462,7 +1459,11 @@ void StreamingServer::EncodeThread()
+             continue;
+         }
+ 
+-        if (forceKeyframe)
++        if (frame.frameIndex < 5)
++        {
++            keyframes_.Request();
++        }
++        if (keyframes_.Take(frame.timestampNs, config.keyframeIntervalSec * 1'000'000'000LL))
+         {
+             encoder->ForceKeyframe();
+         }
+@@ -1531,6 +1532,8 @@ void StreamingServer::EncodeThread()
+                     return;
+                 }
+ 
++                server->keyframes_.Finished(metrics.timestampNs, !metrics.frameDropped && metrics.keyframe &&
++                                                                     !encodedFrame->nals.empty());
+                 if (!metrics.frameDropped && !encodedFrame->nals.empty())
+                 {
+                     if (server->clientUsesUsbAdb_.load())
+@@ -1739,6 +1742,10 @@ void StreamingServer::EncodeThread()
+                 return true;
+             });
+ 
++        if (!encoded)
++        {
++            keyframes_.Finished(frame.timestampNs, false);
++        }
+         ReleaseStreamingFrame(frame);
+ 
+         if (!encoded)
+@@ -1997,7 +2004,7 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+                                          VideoCodecName(selectedCodec));
+                         }
+                         activeVideoCodec_.store(selectedCodec);
+-                        encoder_->ForceKeyframe();
++                        keyframes_.Restart();
+                         frameIndex_ = 0;
+                         encoderReady = true;
+                         const bool usbNetworkClient =
+@@ -2279,7 +2286,7 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+                                          VideoCodecName(selectedCodec));
+                         }
+                         activeVideoCodec_.store(selectedCodec);
+-                        encoder_->ForceKeyframe();
++                        keyframes_.Restart();
+                         frameIndex_ = 0;
+                         encoderReady = true;
+                         spdlog::info("StreamingServer: Client connected via usb_adb: {} refresh={}Hz codec={} backend={}",
+@@ -2587,11 +2594,7 @@ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe
+     requestKeyframeCount_.fetch_add(1);
+     requestKeyframeTotalForAbr_.fetch_add(1);
+ 
+-    std::lock_guard<std::mutex> lock(encoderMutex_);
+-    if (encoder_ != nullptr)
+-    {
+-        encoder_->ForceKeyframe();
+-    }
++    keyframes_.Request();
+ 
+     spdlog::info("StreamingServer: Keyframe requested (reasons=0x{:x}, detail={})",
+                   request.reasonFlags, request.detail);
+@@ -2836,7 +2839,6 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
+ 
+     frameQueue_.Clear();
+     ClearVideoSendQueue();
+-    newEncoder->ForceKeyframe();
+ 
+     bool previousEncoderDrained = true;
+     {
+@@ -2855,6 +2857,7 @@ void StreamingServer::ApplyPendingStreamConfigLocked(
+             encoder_.reset();
+             RenewCallbackAccess();
+             encoder_ = std::move(newEncoder);
++            keyframes_.Restart();
+         }
+     }
+     if (!previousEncoderDrained)
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index bf8734c..d5cd6f0 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -23,6 +23,7 @@
+ #include "GraphicsTypes.h"
+ #include "FramePhaseLock.h"
+ #include "FrameSizes.h"
++#include "KeyframeSchedule.h"
+ #include "StreamingAbr.h"
+ #include "StreamingFoveationSnapshot.h"
+ #include "StreamingFrameQueue.h"
+@@ -363,6 +364,7 @@ class StreamingServer
+ 
+     // Frame sending state
+     uint32_t frameIndex_ = 0;
++    oxrsys::KeyframeSchedule keyframes_;
+ 
+     const std::shared_ptr<oxrsys::FramePhaseLock> framePhaseLock_ = std::make_shared<oxrsys::FramePhaseLock>();
+     int64_t lastDisplayTimingLogNs_ = 0; // control thread only
+diff --git a/runtime/src/VideoEncoder.mm b/runtime/src/VideoEncoder.mm
+index 9115fea..45e3407 100644
+--- a/runtime/src/VideoEncoder.mm
++++ b/runtime/src/VideoEncoder.mm
+@@ -4,6 +4,7 @@
+ #import "Config.h"
+ #import "EncoderHelperClient.h"
+ #import "EncoderPathPolicy.h"
++#import "EncoderKeyframeLimit.h"
+ #import "EncoderSessionColor.h"
+ #import "OverlayCompositor.h"
+ #import "VideoTextureFormat.h"
+@@ -1204,17 +1205,7 @@ bool VideoEncoder::Initialize(uint32_t width, uint32_t height, uint32_t fps,
+         kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
+ 
+     uint32_t keyframeIntervalSec = config.keyframeIntervalSec;
+-    int keyframeInterval = keyframeIntervalSec * std::max(fps, 1u);
+-    CFNumberRef intervalRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &keyframeInterval);
+-    VTSessionSetProperty(compressionSession,
+-        kVTCompressionPropertyKey_MaxKeyFrameInterval, intervalRef);
+-    CFRelease(intervalRef);
+-
+-    double keyframeDuration = (double)keyframeIntervalSec;
+-    CFNumberRef durationRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &keyframeDuration);
+-    VTSessionSetProperty(compressionSession,
+-        kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, durationRef);
+-    CFRelease(durationRef);
++    oxrsys::encoder_keyframes::ApplyLimit(compressionSession, keyframeIntervalSec);
+ 
+     int expectedFps = std::max(fps, 1u);
+     CFNumberRef fpsRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &expectedFps);
+@@ -2651,7 +2642,7 @@ void VideoEncoder::ForceKeyframe()
+     forceKeyframe_.store(true);
+ }
+ 
+-// Rate control only; keyframes and snapshot waits keep the rate given to Initialize.
++// Rate control only; snapshot waits keep the rate given to Initialize.
+ void VideoEncoder::SetFrameRate(uint32_t fps)
+ {
+     if (videoToolbox_.session == nullptr)
+diff --git a/tests/TestKeyframeSchedule.cpp b/tests/TestKeyframeSchedule.cpp
+new file mode 100644
+index 0000000..250bf93
+--- /dev/null
++++ b/tests/TestKeyframeSchedule.cpp
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "KeyframeSchedule.h"
++
++#include <deque>
++#include <functional>
++#include <vector>
++
++namespace
++{
++
++constexpr int64_t kMs = 1'000'000;
++constexpr int64_t kInterval = 2000 * kMs;
++constexpr int64_t kStart = 1'000'000 * kMs;
++
++// Streams with 2 frames in the encoder at a time and returns when each keyframe was made, in ms from the start.
++std::vector<int64_t> Stream(oxrsys::KeyframeSchedule& schedule, int64_t lengthMs,
++                            const std::function<int64_t(int64_t)>& frameMs,
++                            const std::function<bool(int64_t)>& encodes = [](int64_t) { return true; },
++                            const std::function<void(int64_t)>& before = [](int64_t) {})
++{
++    struct Frame
++    {
++        int64_t ms;
++        bool forced;
++    };
++    std::vector<int64_t> keyframes;
++    std::deque<Frame> encoding;
++    for (int64_t ms = 0; ms < lengthMs; ms += frameMs(ms))
++    {
++        before(ms);
++        encoding.push_back({ms, schedule.Take(kStart + ms * kMs, kInterval)});
++        if (encoding.size() > 2)
++        {
++            const Frame done = encoding.front();
++            encoding.pop_front();
++            const bool keyframe = done.forced && encodes(done.ms);
++            schedule.Finished(kStart + done.ms * kMs, keyframe);
++            if (keyframe)
++            {
++                keyframes.push_back(done.ms);
++            }
++        }
++    }
++    return keyframes;
++}
++
++int64_t TenMs(int64_t) { return 10; }
++
++} // namespace
++
++TEST_CASE("One keyframe is made per interval, also when the frame rate changes", "[streaming][keyframes]")
++{
++    oxrsys::KeyframeSchedule schedule;
++    CHECK(Stream(schedule, 8100, TenMs) == std::vector<int64_t>{0, 2000, 4000, 6000, 8000});
++    schedule.Restart();
++    CHECK(Stream(schedule, 8100, [](int64_t ms) { return ms < 3000 ? 20 : 8; }) ==
++          std::vector<int64_t>{0, 2000, 4000, 6000, 8000});
++}
++
++TEST_CASE("A requested keyframe is made at once and restarts the interval", "[streaming][keyframes]")
++{
++    oxrsys::KeyframeSchedule schedule;
++    const auto requestAt = [&](int64_t when) {
++        return [&schedule, when](int64_t ms) {
++            if (ms == when)
++            {
++                schedule.Request();
++            }
++        };
++    };
++    const auto all = [](int64_t) { return true; };
++    CHECK(Stream(schedule, 5000, TenMs, all, requestAt(700)) == std::vector<int64_t>{0, 700, 2700, 4700});
++    schedule.Restart();
++    // Just before one is due, only the requested one is made.
++    CHECK(Stream(schedule, 5000, TenMs, all, requestAt(1990)) == std::vector<int64_t>{0, 1990, 3990});
++}
++
++TEST_CASE("A forced frame that yields no keyframe is replaced at once", "[streaming][keyframes]")
++{
++    oxrsys::KeyframeSchedule schedule;
++    // The loss is known two frames later.
++    CHECK(Stream(schedule, 5000, TenMs, [](int64_t ms) { return ms != 0 && ms != 2030; }) ==
++          std::vector<int64_t>{30, 2060, 4060});
++}
++
++TEST_CASE("A forced frame that never comes back is replaced after the retry time", "[streaming][keyframes]")
++{
++    oxrsys::KeyframeSchedule schedule;
++    const int64_t retry = oxrsys::KeyframeSchedule::kRetryNs;
++    CHECK(schedule.Take(kStart, kInterval));
++    CHECK_FALSE(schedule.Take(kStart + retry - 1, kInterval));
++    CHECK(schedule.Take(kStart + retry, kInterval));
++    schedule.Finished(kStart + retry, true);
++    CHECK_FALSE(schedule.Take(kStart + retry + kInterval - 1, kInterval));
++    CHECK(schedule.Take(kStart + retry + kInterval, kInterval));
++}
++
++TEST_CASE("A keyframe the encoder adds itself restarts the interval", "[streaming][keyframes]")
++{
++    oxrsys::KeyframeSchedule schedule;
++    CHECK(schedule.Take(kStart, kInterval));
++    schedule.Finished(kStart, true);
++    schedule.Finished(kStart + 1000 * kMs, true);
++    CHECK_FALSE(schedule.Take(kStart + 2999 * kMs, kInterval));
++    CHECK(schedule.Take(kStart + 3000 * kMs, kInterval));
++}
+diff --git a/tests/TestVideoToolboxEncoder.mm b/tests/TestVideoToolboxEncoder.mm
+index c28c597..e15a53a 100644
+--- a/tests/TestVideoToolboxEncoder.mm
++++ b/tests/TestVideoToolboxEncoder.mm
+@@ -474,6 +474,54 @@ TEST_CASE("VideoToolbox encodes Metal textures with every advertised codec",
+     }
+ }
+ 
++TEST_CASE("The encoder adds a keyframe only after two intervals without one, whatever the frame rate",
++          "[video][encoder][videotoolbox][keyframes]")
++{
++    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++    REQUIRE(device != nil);
++    id<MTLCommandQueue> queue = [device newCommandQueue];
++    REQUIRE(queue != nil);
++    GraphicsContext graphics = GraphicsContext::Metal((__bridge void*)device,
++                                                       (__bridge void*)queue);
++    std::mutex mutex;
++    std::condition_variable ready;
++    int finished = 0;
++    std::vector<int> keyframes;
++    VideoEncoder encoder;
++    REQUIRE(encoder.Initialize(128, 64, 72, 8, graphics, oxr::protocol::VideoCodec::H265));
++    if (encoder.InProcessSessionUsesHardware())
++    {
++        // 90 frames per second after a start at 72; the interval is the default 2 s.
++        const FrameImageSource image = MakeSource(device, 64, 64, MTLPixelFormatBGRA8Unorm);
++        for (int i = 0; i < 420; ++i)
++        {
++            FrameSource frame = {};
++            frame.left = frame.right = image;
++            REQUIRE(encoder.EncodeStereo(
++                std::move(frame), 1'000'000'000 + i * 1'000'000'000LL / 90,
++                [](const uint8_t*, size_t, bool, int64_t) {},
++                [&, i](const VideoEncoder::FrameMetrics& metrics) {
++                    std::lock_guard<std::mutex> lock(mutex);
++                    ++finished;
++                    if (metrics.keyframe && !metrics.frameDropped)
++                    {
++                        keyframes.push_back(i);
++                    }
++                    ready.notify_one();
++                }));
++            std::unique_lock<std::mutex> lock(mutex);
++            REQUIRE(ready.wait_for(lock, std::chrono::seconds(5), [&] { return finished == i + 1; }));
++        }
++        REQUIRE(keyframes.size() == 2);
++        CHECK(keyframes[0] == 0);
++        CHECK(keyframes[1] >= 358);
++        CHECK(keyframes[1] <= 362);
++    }
++    CHECK(encoder.Shutdown(std::chrono::seconds(5)));
++    [queue release];
++    [device release];
++}
++
+ TEST_CASE("Software VideoToolbox sessions keep the limited-range colour contract",
+           "[video][encoder][videotoolbox][color]")
+ {

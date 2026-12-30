@@ -1,0 +1,1250 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a7bf8f1..d6a76cb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -178,6 +178,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestEncoderHelperIpc.cpp
+     tests/TestEncoderPathPolicy.cpp
+     tests/TestInputManager.cpp
++    tests/TestInputProbe.cpp
+     tests/TestTrackingReceiver.cpp
+     tests/TestSpaceVelocity.cpp
+     tests/TestRuntimePlatform.cpp
+@@ -200,6 +201,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestQuestPassthroughAlphaPolicy.cpp
+     tests/TestQuestShellInteraction.cpp
+     tests/TestQuestFoveation.cpp
++    clients/android-vr/app/src/main/cpp/InputProbe.cpp
+     clients/android-vr/app/src/main/cpp/QuestPassthroughAlphaPolicy.cpp
+     clients/android-vr/app/src/main/cpp/QuestShellInteraction.cpp
+     runtime/src/InputManager.cpp
+diff --git a/clients/android-vr/app/src/main/cpp/CMakeLists.txt b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+index d029572..d8f3f7d 100644
+--- a/clients/android-vr/app/src/main/cpp/CMakeLists.txt
++++ b/clients/android-vr/app/src/main/cpp/CMakeLists.txt
+@@ -65,6 +65,7 @@ add_library(oxrsys_android SHARED
+     VideoDecoder.cpp
+     NetworkReceiver.cpp
+     TrackingSender.cpp
++    InputProbe.cpp
+     UsbNetworkLink.cpp
+ )
+ 
+diff --git a/clients/android-vr/app/src/main/cpp/InputProbe.cpp b/clients/android-vr/app/src/main/cpp/InputProbe.cpp
+new file mode 100644
+index 0000000..c1a3df1
+--- /dev/null
++++ b/clients/android-vr/app/src/main/cpp/InputProbe.cpp
+@@ -0,0 +1,427 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include "InputProbe.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <utility>
++
++namespace oxr
++{
++
++namespace
++{
++
++constexpr int64_t kMs = 1'000'000;
++constexpr int64_t kSecond = 1000 * kMs;
++constexpr int64_t kSleepSliceNs = 10 * kMs;
++constexpr int64_t kPollNs = 50 * kMs;
++constexpr int64_t kGiveUpNs = 60 * kSecond;
++constexpr int64_t kReactNs = 1500 * kMs;
++constexpr int64_t kStageNs = 3 * kSecond;
++constexpr int64_t kControllerPeriodNs = kMs;
++constexpr int64_t kHandPeriodNs = 4 * kMs;
++constexpr int64_t kBlockNs = 16 * kMs;
++constexpr int64_t kFixedLeadNs = 8 * kMs;
++constexpr int64_t kPastEveryNs = 50 * kMs;
++constexpr int64_t kPastForNs = 40 * kMs;
++
++constexpr const char* kDeviceNames[] = {"left controller", "right controller", "left hand", "right hand"};
++
++bool SamePose(const ProbePose& a, const ProbePose& b)
++{
++    return std::memcmp(a.position, b.position, sizeof(a.position)) == 0 &&
++           std::memcmp(a.orientation, b.orientation, sizeof(a.orientation)) == 0;
++}
++
++double Length(const float (&v)[3])
++{
++    return std::sqrt(double(v[0]) * v[0] + double(v[1]) * v[1] + double(v[2]) * v[2]);
++}
++
++// Nearest-rank percentile of sorted values.
++double Percentile(const std::vector<double>& sorted, int percent)
++{
++    if (sorted.empty())
++    {
++        return 0;
++    }
++    const size_t rank = (sorted.size() * percent + 99) / 100;
++    return sorted[rank > 0 ? rank - 1 : 0];
++}
++
++} // namespace
++
++bool PoseRateMeter::Changes::Add(int64_t queryNs, const ProbePose& pose)
++{
++    if (!pose.valid)
++    {
++        hasLast = false;
++        return false;
++    }
++    bool changed = false;
++    if (hasLast)
++    {
++        comparedNs += queryNs - lastNs;
++        changed = !SamePose(pose, last);
++        count += changed;
++    }
++    hasLast = true;
++    last = pose;
++    lastNs = queryNs;
++    return changed;
++}
++
++double PoseRateMeter::Changes::PerSecond() const
++{
++    return comparedNs > 0 ? double(count) * kSecond / double(comparedNs) : 0;
++}
++
++void PoseRateMeter::Reset(size_t maxTicks)
++{
++    current_ = {};
++    fixed_ = {};
++    fixedAskedNs_ = 0;
++    lastFixedChangeNs_.reset();
++    pastActive_ = false;
++    nextPastNs_ = 0;
++    ticks_ = 0;
++    validTicks_ = 0;
++    speedSum_ = 0;
++    for (auto* samples : {&gapsMs_, &settlesMs_, &correctionsMm_})
++    {
++        samples->clear();
++        samples->reserve(maxTicks);
++    }
++    callsUs_.clear();
++    callsUs_.reserve(4 * maxTicks);
++}
++
++void PoseRateMeter::AddCall(int64_t durationNs)
++{
++    callsUs_.push_back(double(durationNs) / 1000.0);
++}
++
++void PoseRateMeter::AddCurrent(int64_t queryNs, const ProbePose& pose)
++{
++    ++ticks_;
++    current_.Add(queryNs, pose);
++    if (!pose.valid)
++    {
++        pastActive_ = false;
++        return;
++    }
++    ++validTicks_;
++    speedSum_ += Length(pose.linearVelocity);
++    if (!pastActive_ && queryNs >= nextPastNs_)
++    {
++        pastActive_ = true;
++        pastNs_ = queryNs;
++        nextPastNs_ = queryNs + kPastEveryNs;
++        settleNs_ = 0;
++        pastFirst_ = pose;
++        pastLast_ = pose;
++    }
++}
++
++void PoseRateMeter::AddFixed(int64_t queryNs, int64_t askedNs, const ProbePose& pose)
++{
++    if (askedNs != fixedAskedNs_)
++    {
++        fixedAskedNs_ = askedNs;
++        fixed_.hasLast = false;
++    }
++    // A failed query hides changes, so the gap across it is unknown.
++    if (!pose.valid)
++    {
++        lastFixedChangeNs_.reset();
++    }
++    if (fixed_.Add(queryNs, pose))
++    {
++        if (lastFixedChangeNs_)
++        {
++            gapsMs_.push_back(double(queryNs - *lastFixedChangeNs_) / kMs);
++        }
++        lastFixedChangeNs_ = queryNs;
++    }
++}
++
++std::optional<int64_t> PoseRateMeter::ClosingFixed(int64_t askedNs) const
++{
++    return fixed_.hasLast && askedNs != fixedAskedNs_ ? std::optional<int64_t>(fixedAskedNs_) : std::nullopt;
++}
++
++std::optional<int64_t> PoseRateMeter::DuePast(int64_t queryNs)
++{
++    if (pastActive_ && queryNs - pastNs_ > kPastForNs)
++    {
++        pastActive_ = false;
++        const float moved[3] = {pastLast_.position[0] - pastFirst_.position[0],
++                                pastLast_.position[1] - pastFirst_.position[1],
++                                pastLast_.position[2] - pastFirst_.position[2]};
++        settlesMs_.push_back(double(settleNs_) / kMs);
++        correctionsMm_.push_back(Length(moved) * 1000.0);
++    }
++    return pastActive_ ? std::optional<int64_t>(pastNs_) : std::nullopt;
++}
++
++void PoseRateMeter::AddPast(int64_t queryNs, const ProbePose& pose)
++{
++    if (!pose.valid)
++    {
++        pastActive_ = false;
++    }
++    else if (pastActive_ && !SamePose(pose, pastLast_))
++    {
++        settleNs_ = queryNs - pastNs_;
++        pastLast_ = pose;
++    }
++}
++
++PoseRateStats PoseRateMeter::Stats()
++{
++    for (auto* samples : {&gapsMs_, &settlesMs_, &correctionsMm_, &callsUs_})
++    {
++        std::sort(samples->begin(), samples->end());
++    }
++    PoseRateStats stats;
++    stats.ticks = ticks_;
++    stats.validFraction = ticks_ > 0 ? double(validTicks_) / double(ticks_) : 0;
++    stats.updatesPerSecond = fixed_.PerSecond();
++    stats.currentChangesPerSecond = current_.PerSecond();
++    stats.speed = validTicks_ > 0 ? speedSum_ / double(validTicks_) : 0;
++    stats.gaps = gapsMs_.size();
++    stats.gapP50Ms = Percentile(gapsMs_, 50);
++    stats.gapP95Ms = Percentile(gapsMs_, 95);
++    stats.settles = settlesMs_.size();
++    stats.settleP50Ms = Percentile(settlesMs_, 50);
++    stats.settleP95Ms = Percentile(settlesMs_, 95);
++    stats.correctionP95Mm = Percentile(correctionsMm_, 95);
++    stats.callP50Us = Percentile(callsUs_, 50);
++    stats.callP95Us = Percentile(callsUs_, 95);
++    stats.callMaxUs = Percentile(callsUs_, 100);
++    return stats;
++}
++
++InputProbe::InputProbe(Callbacks callbacks) : callbacks_(std::move(callbacks))
++{
++}
++
++InputProbe::~InputProbe()
++{
++    Stop();
++}
++
++void InputProbe::Start()
++{
++    if (!thread_.joinable() && !stop_ && !finished_)
++    {
++        thread_ = std::thread([this] { Run(); });
++    }
++}
++
++void InputProbe::Stop()
++{
++    stop_ = true;
++    if (thread_.joinable())
++    {
++        thread_.join();
++    }
++}
++
++bool InputProbe::Finished() const
++{
++    return finished_;
++}
++
++void InputProbe::Run()
++{
++    callbacks_.report("input probe: waiting for both controllers");
++    if (WaitForPoses(LeftController, true, 3 * kSecond))
++    {
++        const char* stages[] = {"still", "slow", "shaken"};
++        for (int i = 0; i < 3 && !stop_; ++i)
++        {
++            callbacks_.buzz(i + 1, false);
++            Sleep(callbacks_.now() + kReactNs);
++            Measure(stages[i], LeftController, kControllerPeriodNs);
++        }
++    }
++    else if (!stop_)
++    {
++        callbacks_.report("input probe: controllers not ready after 60 s, skipping them");
++    }
++
++    if (!stop_)
++    {
++        callbacks_.buzz(1, true);
++        callbacks_.report("input probe: put the controllers down and show both hands");
++        if (WaitForPoses(LeftHand, false, 2 * kSecond))
++        {
++            Measure("hands", LeftHand, kHandPeriodNs);
++        }
++        else if (!stop_)
++        {
++            callbacks_.report("input probe: no hand seen after 60 s");
++        }
++    }
++
++    if (!stop_)
++    {
++        callbacks_.report("input probe: done");
++    }
++    finished_ = true;
++}
++
++void InputProbe::Sleep(int64_t untilNs)
++{
++    while (!stop_)
++    {
++        const int64_t now = callbacks_.now();
++        if (now >= untilNs)
++        {
++            return;
++        }
++        callbacks_.sleepUntil(std::min(untilNs, now + kSleepSliceNs));
++    }
++}
++
++// True once the device pair starting at first has stayed valid for holdNs.
++bool InputProbe::WaitForPoses(Device first, bool needBoth, int64_t holdNs)
++{
++    const int64_t start = callbacks_.now();
++    std::optional<int64_t> validSince;
++    while (!stop_)
++    {
++        const int64_t now = callbacks_.now();
++        int validCount = 0;
++        for (int device = first; device < first + 2; ++device)
++        {
++            ProbePose pose{};
++            validCount += callbacks_.locate(device, now, pose) && pose.valid;
++        }
++        if (validCount < (needBoth ? 2 : 1))
++        {
++            validSince.reset();
++        }
++        else if (!validSince)
++        {
++            validSince = now;
++        }
++        if (validSince && now - *validSince >= holdNs)
++        {
++            return true;
++        }
++        if (now - start >= kGiveUpNs)
++        {
++            return false;
++        }
++        Sleep(now + kPollNs);
++    }
++    return false;
++}
++
++ProbePose InputProbe::Locate(PoseRateMeter& meter, int device, int64_t timeNs)
++{
++    ProbePose pose{};
++    const int64_t before = callbacks_.now();
++    const bool ok = callbacks_.locate(device, timeNs, pose);
++    meter.AddCall(callbacks_.now() - before);
++    pose.valid = ok && pose.valid;
++    return pose;
++}
++
++void InputProbe::Sample(PoseRateMeter& meter, int device, int64_t stageStartNs)
++{
++    const int64_t currentNs = callbacks_.now();
++    const std::optional<int64_t> past = meter.DuePast(currentNs);
++    meter.AddCurrent(currentNs, Locate(meter, device, currentNs));
++
++    const int64_t fixedNs = callbacks_.now();
++    const int64_t blockEndNs = stageStartNs + ((fixedNs - stageStartNs) / kBlockNs + 1) * kBlockNs;
++    const int64_t askedNs = blockEndNs + kFixedLeadNs;
++    if (const std::optional<int64_t> closing = meter.ClosingFixed(askedNs))
++    {
++        meter.AddFixed(fixedNs, *closing, Locate(meter, device, *closing));
++    }
++    const int64_t openNs = callbacks_.now();
++    meter.AddFixed(openNs, askedNs, Locate(meter, device, askedNs));
++
++    if (past)
++    {
++        const int64_t pastQueryNs = callbacks_.now();
++        meter.AddPast(pastQueryNs, Locate(meter, device, *past));
++    }
++}
++
++void InputProbe::Measure(const char* stage, Device first, int64_t periodNs)
++{
++    if (stop_)
++    {
++        return;
++    }
++    const size_t planned = size_t(kStageNs / periodNs);
++    for (PoseRateMeter& meter : meters_)
++    {
++        meter.Reset(planned);
++    }
++    size_t missed = 0;
++    const int64_t start = callbacks_.now();
++    for (size_t tick = 0; tick < planned && !stop_;)
++    {
++        callbacks_.sleepUntil(start + int64_t(tick) * periodNs);
++        for (int i = 0; i < 2 && !stop_; ++i)
++        {
++            Sample(meters_[i], first + i, start);
++        }
++        // Grid points that have already passed are skipped, never caught up.
++        const size_t due = size_t((callbacks_.now() - start + periodNs - 1) / periodNs);
++        const size_t next = std::max(tick + 1, due);
++        missed += std::min(next, planned) - (tick + 1);
++        tick = next;
++    }
++    for (int i = 0; i < 2 && !stop_; ++i)
++    {
++        Report(stage, first + i, meters_[i].Stats(), missed, planned);
++    }
++}
++
++void InputProbe::Report(const char* stage, int device, const PoseRateStats& stats, size_t missed, size_t planned)
++{
++    const char* name = kDeviceNames[device];
++    char line[250];
++    if (stats.validFraction < 0.5)
++    {
++        std::snprintf(line, sizeof(line), "input probe: %s, %s: valid on only %.0f%% of ticks", stage, name,
++                      stats.validFraction * 100);
++        callbacks_.report(line);
++        return;
++    }
++
++    char gap[64] = "n/a";
++    if (stats.gaps > 0)
++    {
++        std::snprintf(gap, sizeof(gap), "p50 %.1f p95 %.1f ms", stats.gapP50Ms, stats.gapP95Ms);
++    }
++    std::snprintf(line, sizeof(line),
++                  "input probe: %s, %s: %.0f updates/s (gap %s), current-time pose changed %.0f/s, valid %.0f%%, "
++                  "speed %.2f m/s",
++                  stage, name, stats.updatesPerSecond, gap, stats.currentChangesPerSecond, stats.validFraction * 100,
++                  stats.speed);
++    callbacks_.report(line);
++
++    char settle[96] = "settle time n/a";
++    if (stats.settles > 0)
++    {
++        std::snprintf(settle, sizeof(settle), "settles after p50 %.1f p95 %.1f ms, corrected by p95 %.2f mm",
++                      stats.settleP50Ms, stats.settleP95Ms, stats.correctionP95Mm);
++    }
++    std::snprintf(line, sizeof(line),
++                  "input probe: %s, %s: %s; call p50 %.0f p95 %.0f max %.0f us; missed %zu of %zu ticks", stage, name,
++                  settle, stats.callP50Us, stats.callP95Us, stats.callMaxUs, missed, planned);
++    callbacks_.report(line);
++}
++
++} // namespace oxr
+diff --git a/clients/android-vr/app/src/main/cpp/InputProbe.h b/clients/android-vr/app/src/main/cpp/InputProbe.h
+new file mode 100644
+index 0000000..ea6168a
+--- /dev/null
++++ b/clients/android-vr/app/src/main/cpp/InputProbe.h
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <optional>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace oxr
++{
++
++struct ProbePose
++{
++    bool valid;
++    float position[3];
++    float orientation[4];
++    float linearVelocity[3];
++};
++
++struct PoseRateStats
++{
++    size_t ticks = 0;
++    double validFraction = 0;
++    double updatesPerSecond = 0;
++    double currentChangesPerSecond = 0;
++    double speed = 0; // m/s, mean
++    size_t gaps = 0;
++    double gapP50Ms = 0;
++    double gapP95Ms = 0;
++    size_t settles = 0;
++    double settleP50Ms = 0;
++    double settleP95Ms = 0;
++    double correctionP95Mm = 0;
++    double callP50Us = 0;
++    double callP95Us = 0;
++    double callMaxUs = 0;
++};
++
++// Analysis of one device's query results. All times are in ns, and an invalid pose stands for a failed call too.
++class PoseRateMeter
++{
++public:
++    // Allocates for maxTicks ticks, so that the Add functions do not allocate.
++    void Reset(size_t maxTicks);
++    void AddCall(int64_t durationNs);
++    // The pose at queryNs, asked at queryNs. Call once per tick.
++    void AddCurrent(int64_t queryNs, const ProbePose& pose);
++    // The pose at askedNs. The update rate comes from how this answer changes while askedNs stays the same.
++    // Before switching to another askedNs, read the ClosingFixed time once more so that no interval goes uncompared.
++    void AddFixed(int64_t queryNs, int64_t askedNs, const ProbePose& pose);
++    std::optional<int64_t> ClosingFixed(int64_t askedNs) const;
++    // The past time to read again on this tick, if any. Ask before AddCurrent.
++    std::optional<int64_t> DuePast(int64_t queryNs);
++    void AddPast(int64_t queryNs, const ProbePose& pose);
++    // Sorts the collected samples.
++    PoseRateStats Stats();
++
++private:
++    struct Changes
++    {
++        bool hasLast = false;
++        ProbePose last{};
++        int64_t lastNs = 0;
++        int64_t comparedNs = 0;
++        size_t count = 0;
++
++        bool Add(int64_t queryNs, const ProbePose& pose);
++        double PerSecond() const;
++    };
++
++    Changes current_;
++    Changes fixed_;
++    int64_t fixedAskedNs_ = 0;
++    std::optional<int64_t> lastFixedChangeNs_;
++
++    bool pastActive_ = false;
++    int64_t pastNs_ = 0;
++    int64_t nextPastNs_ = 0;
++    int64_t settleNs_ = 0;
++    ProbePose pastFirst_{};
++    ProbePose pastLast_{};
++
++    size_t ticks_ = 0;
++    size_t validTicks_ = 0;
++    double speedSum_ = 0;
++    std::vector<double> gapsMs_;
++    std::vector<double> settlesMs_;
++    std::vector<double> correctionsMm_;
++    std::vector<double> callsUs_;
++};
++
++// Log-only measurement of how often tracking delivers new controller and hand poses, and what a pose query costs.
++class InputProbe
++{
++public:
++    enum Device
++    {
++        LeftController,
++        RightController,
++        LeftHand,
++        RightHand
++    };
++
++    struct Callbacks
++    {
++        std::function<int64_t()> now; // ns, the clock used for pose times
++        // May be called from the probe thread. False means the call failed.
++        std::function<bool(int device, int64_t timeNs, ProbePose&)> locate;
++        std::function<void(int count, bool longBuzz)> buzz; // tells the user which stage starts
++        std::function<void(const std::string&)> report;     // one line, < 250 bytes
++        std::function<void(int64_t untilNs)> sleepUntil;
++    };
++
++    explicit InputProbe(Callbacks callbacks);
++    ~InputProbe();
++
++    InputProbe(const InputProbe&) = delete;
++    InputProbe& operator=(const InputProbe&) = delete;
++
++    void Start();
++    // No callback of the probe thread runs after this returns.
++    void Stop();
++    bool Finished() const;
++    // The body of the probe thread, public so that a test can run it synchronously.
++    void Run();
++
++private:
++    void Sleep(int64_t untilNs);
++    ProbePose Locate(PoseRateMeter& meter, int device, int64_t timeNs);
++    bool WaitForPoses(Device first, bool needBoth, int64_t holdNs);
++    void Measure(const char* stage, Device first, int64_t periodNs);
++    void Sample(PoseRateMeter& meter, int device, int64_t stageStartNs);
++    void Report(const char* stage, int device, const PoseRateStats& stats, size_t missed, size_t planned);
++
++    Callbacks callbacks_;
++    std::array<PoseRateMeter, 2> meters_;
++    std::thread thread_;
++    std::atomic<bool> stop_{false};
++    std::atomic<bool> finished_{false};
++};
++
++} // namespace oxr
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index 3d32754..5006610 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -17,6 +17,7 @@
+ #include <netinet/tcp.h>
+ #include <numeric>
+ #include <string>
++#include <sys/prctl.h>
+ #include <sys/socket.h>
+ #include <thread>
+ #include <unistd.h>
+@@ -1681,6 +1682,7 @@ bool XrApp::InitializeHandTracking()
+ 
+ void XrApp::ShutdownHandTracking()
+ {
++    inputProbe_.reset(); // its thread locates the hands
+     for (XrHandTrackerEXT& handTracker : handTrackers_)
+     {
+         if (handTracker != XR_NULL_HANDLE && xrDestroyHandTrackerEXT_ != nullptr)
+@@ -2321,6 +2323,8 @@ void XrApp::ResetConnection(const char* reason)
+     videoContentUMax_ = 1.0f;
+     videoContentVMin_ = 0.0f;
+     videoContentVMax_ = 1.0f;
++    serverWantsInputProbe_ = false;
++    inputProbe_.reset();
+     serverFoveatedEncodingEnabled_ = false;
+     serverFoveationEyeCentered_ = false;
+     clientUpscalingEnabled_ = false;
+@@ -2666,6 +2670,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+     clientUpscalingEnabled_ =
+         (server.serverFeatures & protocol::SERVER_FEATURE_CLIENT_UPSCALING) != 0 &&
+         server.clientUpscalingMode != protocol::ClientUpscalingMode::Off;
++    serverWantsInputProbe_ = (server.serverFeatures & protocol::SERVER_FEATURE_INPUT_PROBE) != 0;
+     const bool serverRequestsPassthrough =
+         (server.serverFeatures & protocol::SERVER_FEATURE_MIXED_REALITY_PASSTHROUGH) != 0;
+     serverMixedRealityPassthroughEnabled_ =
+@@ -2919,6 +2924,7 @@ void XrApp::SendClientConnect(const char* serverIp)
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CURRENT_TIME_CONTROLLERS;
+     }
++    connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_INPUT_PROBE;
+     if (CanUseShellPassthrough())
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_MIXED_REALITY_PASSTHROUGH |
+@@ -3108,6 +3114,140 @@ void XrApp::ApplyPendingHaptics()
+     }
+ }
+ 
++// input_probe = true: starts the probe once per connection and passes on what its thread wants said.
++void XrApp::RunInputProbe()
++{
++    if (!serverWantsInputProbe_ || !IsConnected() || xrConvertTimespecTimeToTimeKHR_ == nullptr)
++    {
++        return;
++    }
++    if (inputProbe_ == nullptr && sessionState_ == XR_SESSION_STATE_FOCUSED)
++    {
++        StartInputProbe();
++    }
++
++    std::vector<std::string> lines;
++    const auto now = std::chrono::steady_clock::now();
++    {
++        std::lock_guard<std::mutex> lock(inputProbeMutex_);
++        lines.swap(inputProbeLines_);
++        if (!inputProbePulsesMs_.empty() && now >= nextInputProbePulse_)
++        {
++            protocol::HapticsCommand pulse;
++            pulse.amplitude = 1.0f;
++            pulse.durationMs = inputProbePulsesMs_.front();
++            inputProbePulsesMs_.pop_front();
++            nextInputProbePulse_ = now + std::chrono::milliseconds(300);
++            std::lock_guard<std::mutex> hapticsLock(pendingHapticsMutex_);
++            for (int hand = 0; hand < 2; ++hand)
++            {
++                pulse.hand = static_cast<uint8_t>(hand);
++                pendingHaptics_[hand] = pulse;
++                hasPendingHaptics_[hand] = true;
++            }
++        }
++    }
++    for (const std::string& line : lines)
++    {
++        LOGI("%s", line.c_str());
++        protocol::InputProbeLine message;
++        strncpy(message.text, line.c_str(), sizeof(message.text) - 1);
++        if (transportMode_ == TransportMode::UsbAdbTcp)
++        {
++            SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Control, &message, sizeof(message));
++        }
++        else if (controlSocket_ >= 0)
++        {
++            send(controlSocket_, &message, sizeof(message), MSG_DONTWAIT);
++        }
++    }
++}
++
++void XrApp::StartInputProbe()
++{
++    const auto xrNow = [this]() -> int64_t {
++        timespec now = {};
++        XrTime time = 0;
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        xrConvertTimespecTimeToTimeKHR_(instance_, &now, &time);
++        return time;
++    };
++    InputProbe::Callbacks callbacks;
++    callbacks.now = xrNow;
++    callbacks.sleepUntil = [xrNow](int64_t untilNs) {
++        // The default slack of 50 us is much for a period of 1 ms.
++        thread_local const int slack = prctl(PR_SET_TIMERSLACK, 1000UL);
++        (void)slack;
++        const int64_t left = untilNs - xrNow();
++        if (left > 0)
++        {
++            const timespec duration = {static_cast<time_t>(left / 1'000'000'000), static_cast<long>(left % 1'000'000'000)};
++            clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr);
++        }
++    };
++    callbacks.locate = [this](int device, int64_t timeNs, ProbePose& pose) { return LocateForProbe(device, timeNs, pose); };
++    callbacks.buzz = [this](int count, bool longBuzz) {
++        std::lock_guard<std::mutex> lock(inputProbeMutex_);
++        inputProbePulsesMs_.assign(static_cast<size_t>(count), longBuzz ? 700.0f : 120.0f);
++    };
++    callbacks.report = [this](const std::string& line) {
++        std::lock_guard<std::mutex> lock(inputProbeMutex_);
++        inputProbeLines_.push_back(line);
++    };
++    inputProbe_ = std::make_unique<InputProbe>(std::move(callbacks));
++    inputProbe_->Start();
++}
++
++bool XrApp::LocateForProbe(int device, int64_t timeNs, ProbePose& pose) const
++{
++    XrPosef found = {};
++    XrVector3f velocity = {};
++    XrSpaceLocationFlags flags = 0;
++    if (device < InputProbe::LeftHand)
++    {
++        XrSpaceVelocity spaceVelocity = {XR_TYPE_SPACE_VELOCITY};
++        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
++        location.next = &spaceVelocity;
++        if (gripSpaces_[device] == XR_NULL_HANDLE ||
++            XR_FAILED(xrLocateSpace(gripSpaces_[device], appSpace_, timeNs, &location)))
++        {
++            return false;
++        }
++        flags = location.locationFlags;
++        found = location.pose;
++        velocity = spaceVelocity.linearVelocity;
++    }
++    else
++    {
++        const XrHandTrackerEXT tracker = handTrackers_[device - InputProbe::LeftHand];
++        XrHandJointVelocityEXT jointVelocities[XR_HAND_JOINT_COUNT_EXT] = {};
++        XrHandJointVelocitiesEXT velocities = {XR_TYPE_HAND_JOINT_VELOCITIES_EXT};
++        velocities.jointCount = XR_HAND_JOINT_COUNT_EXT;
++        velocities.jointVelocities = jointVelocities;
++        XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT] = {};
++        XrHandJointLocationsEXT locations = {XR_TYPE_HAND_JOINT_LOCATIONS_EXT, &velocities};
++        locations.jointCount = XR_HAND_JOINT_COUNT_EXT;
++        locations.jointLocations = joints;
++        XrHandJointsLocateInfoEXT info = {XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT};
++        info.baseSpace = appSpace_;
++        info.time = timeNs;
++        if (tracker == XR_NULL_HANDLE || XR_FAILED(xrLocateHandJointsEXT_(tracker, &info, &locations)))
++        {
++            return false;
++        }
++        flags = locations.isActive == XR_TRUE ? joints[XR_HAND_JOINT_PALM_EXT].locationFlags : 0;
++        found = joints[XR_HAND_JOINT_PALM_EXT].pose;
++        velocity = jointVelocities[XR_HAND_JOINT_PALM_EXT].linearVelocity;
++    }
++    constexpr XrSpaceLocationFlags valid =
++        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++    pose.valid = (flags & valid) == valid;
++    memcpy(pose.position, &found.position, sizeof(pose.position));
++    memcpy(pose.orientation, &found.orientation, sizeof(pose.orientation));
++    memcpy(pose.linearVelocity, &velocity, sizeof(pose.linearVelocity));
++    return true;
++}
++
+ void XrApp::HandleStreamConfigUpdate(const protocol::StreamConfigUpdate& update)
+ {
+     if (update.encodedWidth == 0 ||
+@@ -3937,6 +4077,7 @@ void XrApp::RunFrame()
+             }
+             ApplyPendingHaptics();
+         }
++        RunInputProbe();
+ 
+         // Locate views
+         XrViewLocateInfo viewLocateInfo = {XR_TYPE_VIEW_LOCATE_INFO};
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index 7069898..119b2a6 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -6,6 +6,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <condition_variable>
++#include <deque>
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+ #include <GLES3/gl3.h>
+@@ -22,6 +23,8 @@
+ #include <openxr/openxr_platform.h>
+ 
+ #include "NetworkReceiver.h"
++#include "InputProbe.h"
++#include <InputProbeProtocol.h>
+ #include "QuestPassthroughAlphaPolicy.h"
+ #include "QuestShellInteraction.h"
+ #include "TrackingSender.h"
+@@ -117,6 +120,9 @@ class XrApp
+     void ControlReceiveThreadMain();
+     void HandleControlPayload(const uint8_t* data, size_t size);
+     void ApplyPendingHaptics();
++    void RunInputProbe();
++    void StartInputProbe();
++    bool LocateForProbe(int device, int64_t timeNs, ProbePose& pose) const;
+     void HandleStreamConfigUpdate(const protocol::StreamConfigUpdate& update);
+     void StartStreamConfigWorker();
+     void StopStreamConfigWorker();
+@@ -447,6 +453,13 @@ class XrApp
+     bool appSpaceIsStage_ = false;
+     float shellFloorY_ = 0.0f;
+     quest_shell::ButtonId shellHoveredButton_ = quest_shell::ButtonId::None;
++
++    std::atomic<bool> serverWantsInputProbe_{false};
++    std::mutex inputProbeMutex_;
++    std::vector<std::string> inputProbeLines_;
++    std::deque<float> inputProbePulsesMs_;
++    std::chrono::steady_clock::time_point nextInputProbePulse_{};
++    std::unique_ptr<InputProbe> inputProbe_; // last, so that its thread ends before the rest goes
+ };
+ 
+ } // namespace oxr
+diff --git a/common/InputProbeProtocol.h b/common/InputProbeProtocol.h
+new file mode 100644
+index 0000000..2520ca2
+--- /dev/null
++++ b/common/InputProbeProtocol.h
+@@ -0,0 +1,23 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++// goingraw: input_probe = true asks the client to measure how often the headset has new poses.
++// It answers with lines of text on the control channel, which the runtime logs.
++namespace oxr::protocol
++{
++
++constexpr uint32_t SERVER_FEATURE_INPUT_PROBE = 0x20000000;
++constexpr uint32_t CLIENT_CAPABILITY_INPUT_PROBE = 0x20000000;
++constexpr uint8_t CONTROL_TYPE_INPUT_PROBE = 0xC1;
++
++struct InputProbeLine
++{
++    uint8_t type = CONTROL_TYPE_INPUT_PROBE;
++    char text[255] = {}; // null-terminated UTF-8
++};
++
++} // namespace oxr::protocol
+diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
+index 9e1091d..d488d90 100644
+--- a/runtime/oxrsys-runtime.toml
++++ b/runtime/oxrsys-runtime.toml
+@@ -114,6 +114,10 @@ client_upscaling = false
+ # counteracts encode/upscale softness on the headset. Applied by the client after decode.
+ client_sharpening = 0.0
+ 
++# Measure once per connection how often the headset has new controller and hand poses. The headset app
++# guides with vibrations and the result is logged. Needs a headset app that supports it.
++input_probe = false
++
+ # Quest client reprojection for short decode/network gaps: "off", "pose", or "pose_warp".
+ client_reprojection = "pose"
+ 
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index 94b7f59..d753fd2 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -587,6 +587,10 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.clientSharpening = val;
+             }
+         }
++        else if (key == "input_probe")
++        {
++            values.inputProbe = ParseBool(value, known);
++        }
+         else if (key == "client_reprojection")
+         {
+             value = ParseString(value);
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 7838954..81be2ff 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -52,6 +52,7 @@ struct ConfigValues
+     std::string encoderHelperMode = "auto";
+     std::string encoderHelperPath; // empty = sibling of the runtime dylib
+     std::string streamingTransport = "auto"; // "auto", "wifi", "usb_adb", "usb_ncm"
++    bool inputProbe = false; // the headset app measures its pose rate once per connection
+     std::string foveatedEncodingPreset = "off"; // "off", "light", "medium", "medium_plus", "high"
+     std::string clientFoveationPreset = "auto"; // "auto", "off", "light", "medium", "high"
+     bool clientUpscaling = false;    // Enable Quest shader upscaling
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 876372e..631948d 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -15,6 +15,7 @@
+ #include "VideoEncoder.h"
+ #include <Foveation.h>
+ #include <FecCodec.h>
++#include <InputProbeProtocol.h>
+ 
+ #include <spdlog/spdlog.h>
+ 
+@@ -962,6 +963,10 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+     {
+         announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_STREAM_RECONFIGURE;
+     }
++    if (config.inputProbe)
++    {
++        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_INPUT_PROBE;
++    }
+     if (config.passthroughEnabled)
+     {
+         announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_MIXED_REALITY_PASSTHROUGH;
+@@ -1799,6 +1804,11 @@ void StreamingServer::HandleClientConnect(const oxr::protocol::ClientConnect& cl
+     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+     clientSupportsSpatialEntity_.store(
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_SPATIAL_ENTITY));
++    if (Config::Get().GetValues().inputProbe &&
++        !HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_INPUT_PROBE))
++    {
++        spdlog::warn("StreamingServer: the headset app of '{}' ignores input_probe", clientName);
++    }
+     if (Config::Get().GetValues().passthroughEnabled && !clientSupportsPassthrough)
+     {
+         spdlog::warn("StreamingServer: client '{}' did not advertise passthrough support; app alpha/source-alpha frames will be streamed without headset passthrough",
+@@ -2072,6 +2082,11 @@ void StreamingServer::HandleUsbClientConnect(const oxr::protocol::ClientConnect&
+     clientSupportsMixedRealityPassthrough_.store(clientSupportsPassthrough);
+     clientSupportsSpatialEntity_.store(
+         HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_SPATIAL_ENTITY));
++    if (Config::Get().GetValues().inputProbe &&
++        !HasClientCapability(clientConnect, oxr::protocol::CLIENT_CAPABILITY_INPUT_PROBE))
++    {
++        spdlog::warn("StreamingServer: the headset app of '{}' ignores input_probe", clientName);
++    }
+     if (Config::Get().GetValues().passthroughEnabled && !clientSupportsPassthrough)
+     {
+         spdlog::warn("StreamingServer: USB client '{}' did not advertise passthrough support; app alpha/source-alpha frames will be streamed without headset passthrough",
+@@ -2902,6 +2917,13 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
+         memcpy(&report, data, std::min(size, sizeof(report)));
+         HandleLatencyReport(report);
+     }
++    else if (type == oxr::protocol::CONTROL_TYPE_INPUT_PROBE && size >= sizeof(oxr::protocol::InputProbeLine))
++    {
++        oxr::protocol::InputProbeLine line;
++        memcpy(&line, data, sizeof(line));
++        line.text[sizeof(line.text) - 1] = '\0';
++        oxrsys::StatusLog()->info("{}", line.text);
++    }
+     else if (type == static_cast<uint8_t>(oxr::protocol::ControlType::RequestKeyframe) &&
+              size >= sizeof(oxr::protocol::RequestKeyframe))
+     {
+diff --git a/tests/TestConfig.cpp b/tests/TestConfig.cpp
+index 9b71c38..c2df47e 100644
+--- a/tests/TestConfig.cpp
++++ b/tests/TestConfig.cpp
+@@ -144,6 +144,14 @@ occlusion_mode = "magic"
+     CHECK(values.encoderHelperPath == "/opt/oxrsys/oxrsys-encoder-helper");
+ }
+ 
++TEST_CASE("Config parser keeps the input probe off unless asked", "[config]")
++{
++    std::istringstream empty("[streaming]\n");
++    CHECK_FALSE(ParseConfigToml(empty).inputProbe);
++    std::istringstream input("[streaming]\ninput_probe = true\n");
++    CHECK(ParseConfigToml(input).inputProbe);
++}
++
+ TEST_CASE("Config parser accepts render presets alongside floor calibration", "[config]")
+ {
+     std::istringstream input(R"TOML(
+diff --git a/tests/TestInputProbe.cpp b/tests/TestInputProbe.cpp
+new file mode 100644
+index 0000000..689fc0b
+--- /dev/null
++++ b/tests/TestInputProbe.cpp
+@@ -0,0 +1,235 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdlib>
++#include <random>
++
++#include "InputProbe.h"
++
++using oxr::InputProbe;
++using oxr::ProbePose;
++
++namespace
++{
++
++constexpr int64_t kMs = 1'000'000;
++
++// Simulated clock and runtime: measurements arrive late, later times are extrapolated, earlier ones interpolated.
++struct Sim
++{
++    int64_t periodNs = 2 * kMs;
++    int64_t delayNs = 4 * kMs;
++    int64_t callNs = 10'000;
++    bool valid = true;
++
++    int64_t timeNs = 1000 * kMs;
++    std::vector<std::string> lines;
++    std::vector<std::pair<int64_t, int>> buzzes;
++    std::vector<int64_t> wakeups;
++
++    std::vector<double> position{0.0};
++    std::vector<double> velocity{0.0};
++    std::mt19937 random{1};
++
++    void Generate(size_t index)
++    {
++        std::uniform_real_distribution<double> acceleration(-5.0, 5.0);
++        const double dt = double(periodNs) * 1e-9;
++        while (position.size() <= index)
++        {
++            const double v = velocity.back() * 0.99 + acceleration(random) * dt;
++            position.push_back(position.back() + v * dt);
++            velocity.push_back(v);
++        }
++    }
++
++    bool Locate(int device, int64_t askedNs, ProbePose& pose)
++    {
++        timeNs += callNs;
++        const size_t latest = size_t((timeNs - delayNs) / periodNs);
++        Generate(latest);
++        double x = 0;
++        if (askedNs >= int64_t(latest) * periodNs)
++        {
++            x = position[latest] + velocity[latest] * double(askedNs - int64_t(latest) * periodNs) * 1e-9;
++        }
++        else
++        {
++            const size_t before = size_t(askedNs / periodNs);
++            const double part = double(askedNs % periodNs) / double(periodNs);
++            x = position[before] + (position[before + 1] - position[before]) * part;
++        }
++        pose = {valid, {float(x), float(device), 0}, {0, 0, 0, 1}, {float(velocity[latest]), 0, 0}};
++        return true;
++    }
++
++    InputProbe::Callbacks Callbacks()
++    {
++        return {[this] { return timeNs; },
++                [this](int device, int64_t askedNs, ProbePose& pose) { return Locate(device, askedNs, pose); },
++                [this](int count, bool) { buzzes.emplace_back(timeNs, count); },
++                [this](const std::string& line) { lines.push_back(line); },
++                [this](int64_t untilNs) {
++                    wakeups.push_back(untilNs);
++                    timeNs = std::max(timeNs, untilNs);
++                }};
++    }
++
++    void Run()
++    {
++        InputProbe probe(Callbacks());
++        probe.Run();
++        REQUIRE(probe.Finished());
++        for (const std::string& line : lines)
++        {
++            CHECK(line.size() < 250);
++        }
++    }
++
++    bool Has(const std::string& text) const
++    {
++        return std::any_of(lines.begin(), lines.end(),
++                           [&](const std::string& line) { return line.find(text) != std::string::npos; });
++    }
++
++    // The number after key in the first line that has both prefix and key.
++    double Value(const std::string& prefix, const std::string& key) const
++    {
++        for (const std::string& line : lines)
++        {
++            const size_t at = line.find(key);
++            if (line.find(prefix) != std::string::npos && at != std::string::npos)
++            {
++                return std::strtod(line.c_str() + at + key.size(), nullptr);
++            }
++        }
++        FAIL("no line with " << prefix << " and " << key);
++        return 0;
++    }
++
++    double Updates(const std::string& prefix) const
++    {
++        return Value(prefix, prefix);
++    }
++};
++
++} // namespace
++
++TEST_CASE("InputProbe tells new measurements from extrapolation", "[input-probe]")
++{
++    Sim sim;
++    sim.Run();
++    for (const char* stage : {"still", "slow", "shaken"})
++    {
++        for (const char* side : {"left", "right"})
++        {
++            const std::string prefix = std::string("input probe: ") + stage + ", " + side + " controller: ";
++            CHECK(sim.Updates(prefix) >= 475);
++            CHECK(sim.Updates(prefix) <= 525);
++            CHECK(sim.Value(prefix, "changed ") >= 950);
++            CHECK(sim.Value(prefix, "gap p50 ") == 2.0);
++            CHECK(sim.Value(prefix, "settles after p50 ") >= 4.0);
++            CHECK(sim.Value(prefix, "settles after p50 ") <= 7.5);
++            CHECK(sim.Value(prefix, "missed ") == 0);
++        }
++    }
++    CHECK(sim.Has("input probe: hands, left hand: "));
++    CHECK(sim.Has("input probe: hands, right hand: "));
++    CHECK(sim.lines.back() == "input probe: done");
++    REQUIRE(sim.buzzes.size() == 4);
++    CHECK(sim.buzzes[0].second == 1);
++    CHECK(sim.buzzes[1].second == 2);
++    CHECK(sim.buzzes[2].second == 3);
++}
++
++TEST_CASE("InputProbe measures a 90 Hz runtime", "[input-probe]")
++{
++    Sim sim;
++    sim.periodNs = 1'000'000'000 / 90;
++    sim.Run();
++    for (const char* stage : {"still", "slow", "shaken"})
++    {
++        const std::string prefix = std::string("input probe: ") + stage + ", left controller: ";
++        CHECK(sim.Updates(prefix) >= 85.5);
++        CHECK(sim.Updates(prefix) <= 94.5);
++    }
++}
++
++TEST_CASE("InputProbe skips the ticks that slow calls miss", "[input-probe]")
++{
++    Sim sim;
++    sim.callNs = 700'000;
++    sim.Run();
++    const double missed = sim.Value("still, left controller", "missed ");
++    CHECK(missed > 2000);
++    CHECK(missed < 3000);
++
++    REQUIRE(sim.buzzes.size() == 4);
++    const int64_t stageNs = sim.buzzes[1].first - sim.buzzes[0].first - 1500 * kMs;
++    CHECK(stageNs >= 2995 * kMs);
++    CHECK(stageNs <= 3010 * kMs);
++
++    const int64_t start = sim.buzzes[0].first + 1500 * kMs;
++    for (const int64_t wakeup : sim.wakeups)
++    {
++        if (wakeup >= start && wakeup < start + 3000 * kMs)
++        {
++            CHECK((wakeup - start) % kMs == 0);
++        }
++    }
++}
++
++TEST_CASE("InputProbe gives up on poses that never become valid", "[input-probe]")
++{
++    Sim sim;
++    sim.valid = false;
++    const int64_t start = sim.timeNs;
++    sim.Run();
++    REQUIRE(sim.buzzes.size() == 1);
++    CHECK(sim.buzzes[0].first - start >= 60'000 * kMs);
++    CHECK(sim.buzzes[0].first - start < 60'100 * kMs);
++    CHECK(sim.timeNs - start < 120'200 * kMs);
++    CHECK(sim.Has("controllers not ready after 60 s"));
++    CHECK(sim.Has("no hand seen"));
++    CHECK(sim.lines.back() == "input probe: done");
++}
++
++TEST_CASE("InputProbe stops quickly and stays silent", "[input-probe]")
++{
++    using Clock = std::chrono::steady_clock;
++    const auto toNs = [](Clock::time_point time) {
++        return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
++    };
++    std::atomic<int> calls{0};
++    // 100 ms of probe time pass per ms, so that the run is inside a measuring stage when it is stopped.
++    for (const int64_t speed : {1, 100})
++    {
++        const Clock::time_point origin = Clock::now();
++        InputProbe probe({[&] { return (toNs(Clock::now()) - toNs(origin)) * speed; },
++                          [&](int, int64_t, ProbePose& pose) {
++                              ++calls;
++                              pose = {true, {}, {0, 0, 0, 1}, {}};
++                              return true;
++                          },
++                          [&](int, bool) { ++calls; }, [&](const std::string&) { ++calls; },
++                          [&](int64_t untilNs) {
++                              ++calls;
++                              std::this_thread::sleep_until(origin + std::chrono::nanoseconds(untilNs / speed));
++                          }});
++        probe.Start();
++        probe.Start();
++        std::this_thread::sleep_for(std::chrono::milliseconds(60));
++        const Clock::time_point before = Clock::now();
++        probe.Stop();
++        CHECK(Clock::now() - before < std::chrono::milliseconds(20));
++        const int callsAtStop = calls;
++        probe.Stop();
++        probe.Start();
++        std::this_thread::sleep_for(std::chrono::milliseconds(30));
++        CHECK(calls == callsAtStop);
++        CHECK(probe.Finished());
++    }
++}

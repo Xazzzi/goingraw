@@ -1,0 +1,182 @@
+diff --git a/runtime/src/FramePhaseLock.h b/runtime/src/FramePhaseLock.h
+index 1757b80..cecb600 100644
+--- a/runtime/src/FramePhaseLock.h
++++ b/runtime/src/FramePhaseLock.h
+@@ -8,6 +8,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
++#include <functional>
+ #include <mutex>
+ #include <vector>
+ 
+@@ -36,6 +37,7 @@ class FramePhaseLock
+         bool locked = false;
+         double slackMs = 0; // mean
+         double targetMs = 0;
++        double spreadMs = 0; // from late to early frames, without the outliers
+         double rateErrorPpm = 0; // how much longer than nominal the headset's period is
+         uint32_t repeatedFrames = 0;
+     };
+@@ -64,33 +66,45 @@ class FramePhaseLock
+             return;
+         }
+ 
+-        // Slack wraps from 0 to a whole period when a frame just misses its refresh, hence the circle.
++        // Slack jumps up by a period when a frame misses its refresh, and is counted on from there. Which frames
++        // missed is not reported: they are the largest steps up. A mean on a circle would point the wrong way
++        // once encoding times differ by more than half a period.
+         slacks_.clear();
+-        double x = 0;
+-        double y = 0;
+         const uint32_t count = std::min<uint32_t>(report.sampleCount, oxr::protocol::DISPLAY_TIMING_MAX_SAMPLES);
++        std::vector<double> steps;
++        for (uint32_t i = 1; i < count; ++i)
++        {
++            steps.push_back((report.samples[i].slackUs - report.samples[i - 1].slackUs) * 1.0e3);
++        }
++        std::sort(steps.begin(), steps.end(), std::greater<>());
++        const size_t repeats = std::min<size_t>(report.repeatedFrames, steps.size());
++        const double repeatStep = repeats > 0 ? std::max(steps[repeats - 1], periodNs_ / 4) : periodNs_;
++        double refreshesLate = 0;
++        double sum = 0;
+         for (uint32_t i = 0; i < count; ++i)
+         {
+             const oxr::protocol::DisplayTimingSample& sample = report.samples[i];
+-            if (sample.presentationTimeNs < startNs_)
++            if (i > 0)
++            {
++                refreshesLate -= sample.skippedFrames;
++                refreshesLate += (sample.slackUs - report.samples[i - 1].slackUs) * 1.0e3 >= repeatStep ? 1 : 0;
++            }
++            if (sample.presentationTimeNs >= startNs_)
+             {
+-                continue;
++                slacks_.push_back(sample.slackUs * 1.0e3 - refreshesLate * periodNs_);
++                sum += slacks_.back();
+             }
+-            const double slack = sample.slackUs * 1.0e3;
+-            slacks_.push_back(slack);
+-            x += std::cos(slack * 2 * kPi / periodNs_);
+-            y += std::sin(slack * 2 * kPi / periodNs_);
+         }
+-        if (slacks_.size() < 4 || std::hypot(x, y) < 0.3 * static_cast<double>(slacks_.size()))
++        if (slacks_.size() < 4)
+         {
+             return;
+         }
+-        double mean = std::atan2(y, x) * periodNs_ / (2 * kPi);
+-        mean += mean < 0 ? periodNs_ : 0;
++        double mean = sum / static_cast<double>(slacks_.size());
+         for (double& slack : slacks_)
+         {
+-            slack = Fold(slack - mean);
++            slack -= mean;
+         }
++        mean -= periodNs_ * std::floor(mean / periodNs_);
+         std::sort(slacks_.begin(), slacks_.end());
+         const size_t outliers = slacks_.size() / 20;
+ 
+@@ -105,7 +119,7 @@ class FramePhaseLock
+         double high = periodNs_ - kMissMarginNs - earlyNs_;
+         if (low > high)
+         {
+-            low = high = periodNs_ / 2;
++            low = high = (low + high) / 2;
+         }
+         const double error = mean - low;
+         double perSecond = error / (error < 0 ? kFastSeconds : kSlowSeconds);
+@@ -116,8 +130,9 @@ class FramePhaseLock
+         const double proportional = perSecond * periodNs_ / 1.0e9;
+         if (std::abs(proportional + rateNs_) < maxStep)
+         {
+-            // Critically damped on the slow side. The fast side settles at a small error, so it weighs more.
+-            const double weighted = error < 0 ? 20 * error : error;
++            // Critically damped on the slow side. The fast sides settle at a small error, so they weigh more,
++            // both alike: frames that spread too wide for either margin must not look like clock drift.
++            const double weighted = error + 19 * std::min(error, 0.0) + 19 * std::max(mean - high, 0.0);
+             rateNs_ += weighted * seconds / (4 * kSlowSeconds * kSlowSeconds) * periodNs_ / 1.0e9;
+             rateNs_ = std::clamp(rateNs_, -maxRate, maxRate);
+         }
+@@ -126,6 +141,7 @@ class FramePhaseLock
+         status_.locked = mean > low - 0.5e6 && mean < high + 0.5e6;
+         status_.slackMs = mean / 1.0e6;
+         status_.targetMs = low / 1.0e6;
++        status_.spreadMs = (lateNs_ + earlyNs_) / 1.0e6;
+         status_.rateErrorPpm = rateNs_ / periodNs_ * 1.0e6;
+     }
+ 
+@@ -150,11 +166,6 @@ class FramePhaseLock
+     }
+ 
+ private:
+-    static constexpr double kPi = 3.14159265358979323846;
+-
+-    // To the nearest equivalent within half a period of zero.
+-    double Fold(double value) const { return value - periodNs_ * std::round(value / periodNs_); }
+-
+     void Clear()
+     {
+         lastReportNs_ = 0;
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 14ec598..8d8a67a 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -2577,8 +2577,8 @@ void StreamingServer::HandleDisplayTiming(const uint8_t* data, size_t size)
+     {
+         lastDisplayTimingLogNs_ = nowNs;
+         const oxrsys::FramePhaseLock::Status status = framePhaseLock_->TakeStatus();
+-        spdlog::info("StreamingServer: headset timing {} slack={:.2f}ms target={:.2f}ms clock={:+.0f}ppm repeats={}",
+-                     status.locked ? "locked" : "not locked", status.slackMs, status.targetMs,
++        spdlog::info("StreamingServer: headset timing {} slack={:.2f}ms target={:.2f}ms spread={:.2f}ms clock={:+.0f}ppm repeats={}",
++                     status.locked ? "locked" : "not locked", status.slackMs, status.targetMs, status.spreadMs,
+                      status.rateErrorPpm, status.repeatedFrames);
+     }
+ }
+diff --git a/tests/TestFramePhaseLock.cpp b/tests/TestFramePhaseLock.cpp
+index e636d89..d3e7093 100644
+--- a/tests/TestFramePhaseLock.cpp
++++ b/tests/TestFramePhaseLock.cpp
+@@ -20,6 +20,9 @@ struct Simulation
+     double periodNs = 1.0e9 / 120;
+     double displayPeriodNs = 1.0e9 / 119.98;
+     double jitterNs = 0;
++    double slowerNs = 0; // the encoder flips to taking this much longer and back
++    int framesPerFlip = 6;
++    int frames = 0;
+     bool reports = true;
+     bool corrects = true;
+     double frame = 1.0e9;
+@@ -50,7 +53,8 @@ struct Simulation
+             while (frame <= refresh)
+             {
+                 std::normal_distribution<double> noise(0, jitterNs > 0 ? jitterNs : 1);
+-                lastReady = std::max(lastReady, frame + latencyNs + (jitterNs > 0 ? noise(random) : 0));
++                const double flip = ++frames / framesPerFlip % 2 != 0 ? slowerNs : 0;
++                lastReady = std::max(lastReady, frame + latencyNs + flip + (jitterNs > 0 ? noise(random) : 0));
+                 decoded.emplace_back(frame, lastReady);
+                 const double step = double(lock.Correction(int64_t(frame)).count());
+                 largestStepNs = std::max(largestStepNs, std::abs(step));
+@@ -155,6 +159,22 @@ TEST_CASE("FramePhaseLock stands jumps of the encoding time", "[streaming]")
+     CHECK(s.Slack(0.5) > 1.5);
+ }
+ 
++TEST_CASE("FramePhaseLock holds still while encoding times flip by more than half a period", "[streaming]")
++{
++    for (const int frames : {5, 18, 48})
++    {
++        CAPTURE(frames);
++        Simulation simulation;
++        simulation.slowerNs = 4.8e6;
++        simulation.framesPerFlip = frames;
++        simulation.jitterNs = 0.12e6;
++        simulation.Run(20);
++        simulation.Run(60);
++        CHECK(simulation.repeats < 60);
++        CHECK(std::abs(simulation.lock.TakeStatus().rateErrorPpm) <= 200);
++    }
++}
++
+ TEST_CASE("FramePhaseLock follows a change of the display rate", "[streaming]")
+ {
+     Simulation s;

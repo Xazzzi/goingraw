@@ -1,0 +1,135 @@
+diff --git a/runtime/src/ControllerHistory.cpp b/runtime/src/ControllerHistory.cpp
+index 5e871fc..213690e 100644
+--- a/runtime/src/ControllerHistory.cpp
++++ b/runtime/src/ControllerHistory.cpp
+@@ -22,6 +22,12 @@ constexpr int64_t kAngularFitNs = 20 * kMs;
+ // no acceleration, a little less lead, and none while it is as slow as a hand that holds still.
+ constexpr float kAngularLead = 0.8f;
+ constexpr float kRestRadiansPerSecond = 0.5f;
++// A turn that slows down gets less lead still. It eases off quickly and comes back slowly.
++constexpr float kBrakeGain = 0.75f;
++constexpr int64_t kBrakeFitNs = 40 * kMs;
++constexpr float kBrakeOnSeconds = 0.010f;
++constexpr float kBrakeOffSeconds = 0.030f;
++constexpr float kMaxBrakePerSecond = 60.0f;
+ constexpr int64_t kReportNs = 10'000 * kMs;
+ constexpr size_t kMinFitSamples = 6;
+ 
+@@ -145,6 +151,35 @@ void ControllerHistory::Match(int64_t sampleTimeNs, int64_t receiveTimeNs)
+     offsetNs_ = std::min(bucketMinNs_, previousMinNs_);
+ }
+ 
++// How fast the turn slows down, as a share of its speed per second.
++void ControllerHistory::UpdateBraking(HandHistory& hand)
++{
++    const HandSample& newest = hand.samples.back();
++    std::vector<float> times;
++    std::vector<glm::vec3> speeds;
++    for (auto it = hand.samples.rbegin(); it != hand.samples.rend(); ++it)
++    {
++        const int64_t age = newest.timeNs - it->timeNs;
++        if (age > kBrakeFitNs || (it->flags & CONTROLLER_SAMPLE_VELOCITY_VALID) == 0)
++        {
++            break;
++        }
++        times.push_back(static_cast<float>(-age) / 1.0e9f);
++        speeds.push_back({glm::length(Vec(it->pose.angularVelocity)), 0.0f, 0.0f});
++    }
++    float braking = 0;
++    if (times.size() >= kMinFitSamples)
++    {
++        const Line speed = Fit(times, speeds);
++        braking = std::clamp(-speed.slope.x / std::max(speed.value.x, 0.001f), 0.0f, kMaxBrakePerSecond);
++    }
++    const float seconds = hand.samples.size() < 2
++        ? 0.0f
++        : static_cast<float>(newest.timeNs - std::prev(hand.samples.end(), 2)->timeNs) / 1.0e9f;
++    const float settle = braking > hand.braking ? kBrakeOnSeconds : kBrakeOffSeconds;
++    hand.braking += (braking - hand.braking) * (1.0f - std::exp(-seconds / settle));
++}
++
+ void ControllerHistory::Add(const ControllerSample& sample, int64_t receiveTimeNs)
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+@@ -169,6 +204,7 @@ void ControllerHistory::Add(const ControllerSample& sample, int64_t receiveTimeN
+         }
+         hand.lastReceiveNs = receiveTimeNs;
+         ++hand.received;
++        UpdateBraking(hand);
+         ScorePending(hand);
+     }
+ 
+@@ -254,7 +290,9 @@ std::optional<ControllerHistory::Latest> ControllerHistory::Find(int hand, int64
+             : linear.front();
+         const glm::vec3 turn = angular.size() >= kMinFitSamples ? Fit(angularTimes, angular).value : angular.front();
+         const float turning = glm::smoothstep(0.0f, kRestRadiansPerSecond, glm::length(turn));
+-        latest.motion = Motion{move * strength_, turn * (strength_ * kAngularLead * turning)};
++        const float brake = std::max(
++            1.0f - kBrakeGain * 0.5f * hands_[hand].braking * latest.horizonSeconds, 0.0f);
++        latest.motion = Motion{move * strength_, turn * (strength_ * kAngularLead * turning * brake)};
+     }
+     return latest;
+ }
+diff --git a/runtime/src/ControllerHistory.h b/runtime/src/ControllerHistory.h
+index 7b0c4f8..15e17fb 100644
+--- a/runtime/src/ControllerHistory.h
++++ b/runtime/src/ControllerHistory.h
+@@ -80,6 +80,7 @@ class ControllerHistory
+     struct HandHistory;
+     void Match(int64_t sampleTimeNs, int64_t receiveTimeNs);
+     int64_t TargetNs(int64_t nowNs, int64_t horizonNs) const;
++    static void UpdateBraking(HandHistory& hand);
+     void ScorePending(HandHistory& hand);
+ 
+     mutable std::mutex mutex_;
+@@ -94,6 +95,7 @@ class ControllerHistory
+         std::deque<HandSample> samples;
+         int64_t lastReceiveNs = 0;
+         std::deque<Pending> pending;
++        float braking = 0;
+         uint32_t received = 0;
+     };
+     std::array<HandHistory, 2> hands_;
+diff --git a/tests/TestControllerHistory.cpp b/tests/TestControllerHistory.cpp
+index 0fa4a48..aed9799 100644
+--- a/tests/TestControllerHistory.cpp
++++ b/tests/TestControllerHistory.cpp
+@@ -87,6 +87,38 @@ TEST_CASE("ControllerHistory does not throw the aim ray around", "[tracking]")
+     CHECK(glm::length(history.Find(0, 3'000 * kMs + kOffset, 40 * kMs)->motion->linear) == 0.0f);
+ }
+ 
++TEST_CASE("ControllerHistory eases off when a turn slows down", "[tracking]")
++{
++    ControllerHistory history;
++    const auto turnAt = [&](int64_t time, float speed) {
++        ControllerSample sample = LeftSample(time);
++        sample.hands[0].angularVelocity[1] = speed;
++        history.Add(sample, time + kOffset);
++        return history.Find(0, time + kOffset, 40 * kMs)->motion->angular.y / speed;
++    };
++    float share = 0;
++    int64_t time = 1'000 * kMs;
++    for (; time < 1'200 * kMs; time += 2 * kMs)
++    {
++        share = turnAt(time, 0.03f * float(time / kMs - 1'000) + 1.0f); // speeding up
++    }
++    CHECK_THAT(share, WithinAbs(0.8f, 0.02f));
++    float lowest = share;
++    for (; time < 1'260 * kMs; time += 2 * kMs)
++    {
++        const float next = turnAt(time, 7.0f - 0.1f * float(time / kMs - 1'200)); // braking
++        CHECK(std::abs(next - share) < 0.12f); // no jumps
++        share = next;
++        lowest = std::min(lowest, share);
++    }
++    CHECK(lowest < 0.45f);
++    for (; time < 1'600 * kMs; time += 2 * kMs)
++    {
++        share = turnAt(time, 3.0f);
++    }
++    CHECK_THAT(share, WithinAbs(0.8f, 0.02f));
++}
++
+ TEST_CASE("ControllerHistory matches the clocks by the fastest transfers", "[tracking]")
+ {
+     ControllerHistory history;

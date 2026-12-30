@@ -1,0 +1,61 @@
+#version 450
+// A tile of the cloud map: the upper sky by azimuth and root of the height; light in rgb, what shows through in a.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture3D noise_cells;
+layout(binding = 128) uniform sampler tiled;
+layout(binding = 384, rgba16f) uniform writeonly image2D target;
+layout(push_constant) uniform Push {
+    vec4 light;   // towards it, w: how far the wind has carried the clouds, in km
+    vec4 color;   // its irradiance
+    vec4 ambient; // of the sky around
+    vec4 haze;    // of the horizon, w: unused
+    ivec4 tile;   // xy: where this tile starts
+};
+
+const float ALTITUDE = 3.0, COVER = 0.56, DENSITY = 2.4;
+
+float noise(vec3 p) {
+    return textureLod(sampler3D(noise_cells, tiled), p / 64.0, 0.0).r;
+}
+
+float cloud(vec2 p, int octaves) {
+    float sum = 0.0, weight = 0.5, total = 0.0;
+    vec3 q = vec3(p * vec2(0.55, 0.85), 11.5);
+    for (int i = 0; i < octaves; i++) {
+        sum += weight * noise(q);
+        total += weight;
+        q = q * 2.03 + vec3(17.0, 9.0, 3.0);
+        weight *= 0.52;
+    }
+    // banks and clear stretches
+    float banks = noise(vec3(p * 0.13, 40.5));
+    return clamp((sum / total - COVER - 0.16 * (0.5 - banks)) * 2.6, 0.0, 1.0);
+}
+
+void main() {
+    ivec2 at = tile.xy + ivec2(gl_GlobalInvocationID.xy);
+    vec2 size = vec2(imageSize(target));
+    vec2 uv = (vec2(at) + 0.5) / size;
+    float azimuth = (uv.x - 0.5) * 6.2831853, height = uv.y * uv.y * 1.5707963;
+    vec3 d = vec3(cos(height) * cos(azimuth), sin(height), cos(height) * sin(azimuth));
+    // the layer curves down to the horizon
+    float far = ALTITUDE / (d.y + 0.045);
+    vec2 p = d.xz * far + vec2(light.w, 0.4 * light.w);
+    // fewer octaves where the layer is seen far off, or they turn to speckle
+    float density = cloud(p, far < 9.0 ? 5 : 4);
+    vec4 result = vec4(0.0, 0.0, 0.0, 1.0);
+    if (density > 0.0) {
+        // how much cloud lies towards the light
+        vec2 step_to = light.xz / max(light.y, 0.25);
+        float shade = cloud(p + step_to * 0.12, 4) + cloud(p + step_to * 0.35, 3);
+        float thick = 1.0 - exp(-DENSITY * density);
+        float mu = max(dot(d, light.xyz), 0.0);
+        // silver rims towards the light
+        float forward = 0.05 + 0.12 * pow(mu, 8.0) + 0.6 * pow(mu, 64.0) * (1.0 - 0.6 * density);
+        vec3 lit = color.rgb * forward * exp(-1.3 * shade) + ambient.rgb * (1.1 - 0.4 * density);
+        float gone = 1.0 - exp(-far * 0.035);
+        float cover = 0.85 * thick;
+        result = vec4(mix(lit, haze.rgb, gone) * cover, 1.0 - cover);
+    }
+    imageStore(target, at, result);
+}

@@ -1,0 +1,145 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4accc1f..006acfc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -169,6 +169,7 @@ set(OXRSYS_LOGCAT_TEST_ENV
+ )
+ 
+ add_executable(oxrsys_runtime_tests
++    tests/TestAccessUnit.cpp
+     tests/TestBoundedDrain.cpp
+     tests/TestClientAdmission.cpp
+     tests/TestClientLiveness.cpp
+diff --git a/runtime/src/AccessUnit.h b/runtime/src/AccessUnit.h
+new file mode 100644
+index 0000000..33e1469
+--- /dev/null
++++ b/runtime/src/AccessUnit.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <Protocol.h>
++
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace oxrsys::streaming
++{
++
++// Joins a frame's NAL units into one record. MediaCodec takes a whole access unit per input buffer,
++// and the Quest decoder has only 4: a keyframe sent as VPS, SPS, PPS, SEI and slice overflows them.
++template <typename NalUnit>
++void MergeNalUnits(std::vector<NalUnit>& nals)
++{
++    constexpr size_t headerSize = sizeof(oxr::protocol::TcpVideoNalHeader);
++    size_t total = headerSize;
++    for (const NalUnit& nal : nals)
++    {
++        total += nal.tcpPayload.size() - headerSize;
++    }
++    if (nals.size() < 2 || total > oxr::protocol::TCP_MAX_RECORD_PAYLOAD)
++    {
++        return;
++    }
++
++    NalUnit& merged = nals.front();
++    merged.tcpPayload.reserve(total);
++    for (size_t i = 1; i < nals.size(); ++i)
++    {
++        merged.tcpPayload.insert(merged.tcpPayload.end(), nals[i].tcpPayload.begin() + headerSize,
++                                 nals[i].tcpPayload.end());
++        merged.isKeyframe = merged.isKeyframe || nals[i].isKeyframe;
++    }
++    oxr::protocol::TcpVideoNalHeader header;
++    memcpy(&header, merged.tcpPayload.data(), headerSize);
++    header.payloadSize = static_cast<uint32_t>(total - headerSize);
++    memcpy(merged.tcpPayload.data(), &header, headerSize);
++    nals.resize(1);
++}
++
++} // namespace oxrsys::streaming
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 94481cd..fa2c141 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MPL-2.0
+ 
+ #include "StreamingServer.h"
++#include "AccessUnit.h"
+ #include "ClientLiveness.h"
+ #include "Config.h"
+ #include "RuntimePlatform.h"
+@@ -1502,6 +1503,10 @@ void StreamingServer::EncodeThread()
+ 
+                 if (!metrics.frameDropped && !encodedFrame->nals.empty())
+                 {
++                    if (server->clientUsesUsbAdb_.load())
++                    {
++                        oxrsys::streaming::MergeNalUnits(encodedFrame->nals);
++                    }
+                     server->QueueEncodedVideoFrame(std::move(*encodedFrame));
+                 }
+                 else if (metrics.frameDropped)
+diff --git a/tests/TestAccessUnit.cpp b/tests/TestAccessUnit.cpp
+new file mode 100644
+index 0000000..9f7715c
+--- /dev/null
++++ b/tests/TestAccessUnit.cpp
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_test_macros.hpp>
++
++#include "AccessUnit.h"
++
++namespace
++{
++struct NalUnit
++{
++    std::vector<uint8_t> tcpPayload;
++    bool isKeyframe = false;
++};
++
++NalUnit MakeNal(uint8_t type, size_t bodySize)
++{
++    oxr::protocol::TcpVideoNalHeader header = {};
++    header.frameIndex = 7;
++    header.payloadSize = static_cast<uint32_t>(5 + bodySize);
++    NalUnit nal;
++    nal.isKeyframe = true;
++    nal.tcpPayload.resize(sizeof(header));
++    memcpy(nal.tcpPayload.data(), &header, sizeof(header));
++    nal.tcpPayload.insert(nal.tcpPayload.end(), {0, 0, 0, 1, type});
++    nal.tcpPayload.insert(nal.tcpPayload.end(), bodySize, type);
++    return nal;
++}
++} // namespace
++
++TEST_CASE("MergeNalUnits joins a keyframe into one record in order", "[streaming]")
++{
++    std::vector<NalUnit> nals = {MakeNal(0x40, 1), MakeNal(0x42, 2), MakeNal(0x26, 3)};
++    oxrsys::streaming::MergeNalUnits(nals);
++
++    REQUIRE(nals.size() == 1);
++    CHECK(nals[0].isKeyframe);
++    oxr::protocol::TcpVideoNalHeader header;
++    memcpy(&header, nals[0].tcpPayload.data(), sizeof(header));
++    CHECK(header.frameIndex == 7);
++    CHECK(header.payloadSize == 21);
++    const std::vector<uint8_t> body(nals[0].tcpPayload.begin() + sizeof(header), nals[0].tcpPayload.end());
++    CHECK(body == std::vector<uint8_t>{0, 0, 0, 1, 0x40, 0x40, 0, 0, 0, 1, 0x42, 0x42, 0x42,
++                                       0, 0, 0, 1, 0x26, 0x26, 0x26, 0x26});
++}
++
++TEST_CASE("MergeNalUnits leaves a single NAL unit alone", "[streaming]")
++{
++    std::vector<NalUnit> nals = {MakeNal(0x02, 4)};
++    const std::vector<uint8_t> before = nals[0].tcpPayload;
++    oxrsys::streaming::MergeNalUnits(nals);
++    REQUIRE(nals.size() == 1);
++    CHECK(nals[0].tcpPayload == before);
++}

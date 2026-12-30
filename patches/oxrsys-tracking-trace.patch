@@ -1,0 +1,360 @@
+diff --git a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp b/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
+index c54d732..d5b3c18 100644
+--- a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
++++ b/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
+@@ -152,14 +152,22 @@ bool TrackingSender::ConnectTcp(uint16_t trackingPort)
+ 
+ bool TrackingSender::Send(const protocol::ControllerSample& sample)
+ {
+-    struct
+-    {
+-        protocol::TcpRecordHeader header;
+-        uint8_t payload[sizeof(protocol::ControllerSample)];
+-    } record;
+-    record.header.type = protocol::TCP_RECORD_CONTROLLER_SAMPLE;
+-    record.header.payloadSize = sizeof(sample);
+-    memcpy(record.payload, &sample, sizeof(sample));
++    return SendRecord(protocol::TCP_RECORD_CONTROLLER_SAMPLE, &sample, sizeof(sample));
++}
++
++bool TrackingSender::Send(const std::vector<protocol::SettledPose>& poses)
++{
++    return SendRecord(protocol::TCP_RECORD_SETTLED_POSES, poses.data(), poses.size() * sizeof(poses[0]));
++}
++
++bool TrackingSender::SendRecord(protocol::TcpRecordType type, const void* data, size_t size)
++{
++    protocol::TcpRecordHeader header;
++    header.type = type;
++    header.payloadSize = static_cast<uint32_t>(size);
++    std::vector<uint8_t> record(sizeof(header) + size);
++    memcpy(record.data(), &header, sizeof(header));
++    memcpy(record.data() + sizeof(header), data, size);
+ 
+     std::lock_guard<std::mutex> lock(sendMutex_);
+     if (socket_ < 0 || !usbMode_)
+@@ -167,7 +175,7 @@ bool TrackingSender::Send(const protocol::ControllerSample& sample)
+         return false;
+     }
+     bool wroteAny = false;
+-    const SendResult result = SendAll(socket_, &record, sizeof(record), wroteAny);
++    const SendResult result = SendAll(socket_, record.data(), record.size(), wroteAny);
+     if (result == SendResult::Failed)
+     {
+         LOGE("USB controller sample send failed; closing TCP tracking socket");
+diff --git a/clients/android-vr/app/src/main/cpp/TrackingSender.h b/clients/android-vr/app/src/main/cpp/TrackingSender.h
+index 83fe590..13a30d4 100644
+--- a/clients/android-vr/app/src/main/cpp/TrackingSender.h
++++ b/clients/android-vr/app/src/main/cpp/TrackingSender.h
+@@ -4,6 +4,7 @@
+ 
+ #include <atomic>
+ #include <mutex>
++#include <vector>
+ #include <ControllerSamples.h>
+ #include <atomic>
+ #include <cstdint>
+@@ -40,11 +41,14 @@ class TrackingSender
+     // Both may be called from any thread, but not while connecting or disconnecting.
+     bool Send(const protocol::TrackingPacket& packet);
+     bool Send(const protocol::ControllerSample& sample); // USB only
++    bool Send(const std::vector<protocol::SettledPose>& poses); // USB only
+ 
+     bool IsConnected() const { return socket_ >= 0; }
+     bool IsUsbMode() const { return usbMode_; }
+ 
+ private:
++    bool SendRecord(protocol::TcpRecordType type, const void* data, size_t size);
++
+     std::mutex sendMutex_;
+     std::atomic<int> socket_{-1};
+     bool usbMode_ = false;
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index e8e1445..da7de9a 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -11,6 +11,7 @@
+ #include <array>
+ #include <cerrno>
+ #include <cctype>
++#include <deque>
+ #include <cmath>
+ #include <cstring>
+ #include <netinet/in.h>
+@@ -2731,6 +2732,8 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+             ? static_cast<int>(server.reserved == protocol::CONTROLLER_SAMPLE_RATE_AUTO ? -1 : server.reserved * 10)
+             : 0;
+ 
++    recordSettledPoses_ = (server.serverFeatures & protocol::SERVER_FEATURE_SETTLED_POSES) != 0;
++
+     // Compute aspect-ratio-correct blit viewport within the Quest swapchain.
+     // Mac renders stereo side-by-side: per-eye width = renderWidth / 2.
+     macEyeAspect_ = static_cast<float>(server.renderWidth / 2) /
+@@ -2930,7 +2933,7 @@ void XrApp::SendClientConnect(const char* serverIp)
+     if (xrConvertTimespecTimeToTimeKHR_ != nullptr)
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CURRENT_TIME_CONTROLLERS |
+-            protocol::CLIENT_CAPABILITY_CONTROLLER_SAMPLES;
++            protocol::CLIENT_CAPABILITY_CONTROLLER_SAMPLES | protocol::CLIENT_CAPABILITY_SETTLED_POSES;
+     }
+     connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_INPUT_PROBE;
+     if (CanUseShellPassthrough())
+@@ -5745,6 +5748,26 @@ void XrApp::ControllerSampleThreadMain()
+     int fixedRateHz = std::max(controllerSampleRateHz_.load(), 0);
+     protocol::ControllerSample last;
+     int64_t sentNs[2] = {};
++    // Looked up twice, to see whether the first time was late enough.
++    constexpr int64_t kSettledAfterNs[] = {20'000'000, 40'000'000};
++    struct Lookup
++    {
++        XrTime time;
++        int hand;
++    };
++    std::deque<Lookup> lookups[2];
++    std::vector<protocol::SettledPose> settled;
++    const auto locateGrip = [this](int hand, XrTime asked) {
++        DetectorPose pose;
++        XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
++        constexpr XrSpaceLocationFlags located =
++            XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++        pose.valid = XR_SUCCEEDED(xrLocateSpace(gripSpaces_[hand], appSpace_, asked, &location)) &&
++                     (location.locationFlags & located) == located;
++        memcpy(pose.values, &location.pose.position, sizeof(location.pose.position));
++        memcpy(pose.values + 3, &location.pose.orientation, sizeof(location.pose.orientation));
++        return pose;
++    };
+     uint32_t checks = 0, packets = 0, updates[2] = {};
+     int64_t reportNs = SteadyClockNowNs(), reportCpuNs = 0;
+     LOGI("Controller sampling started: %s", fixedRateHz > 0 ? "fixed rate" : "on tracking updates");
+@@ -5780,17 +5803,8 @@ void XrApp::ControllerSampleThreadMain()
+             {
+                 const float* v = last.hands[hand].linearVelocity;
+                 const bool moving = std::hypot(v[0], v[1], v[2]) > 0.1f;
+-                const bool updated = detectors[hand].Check(time, moving, [&](int64_t asked) {
+-                    DetectorPose pose;
+-                    XrSpaceLocation location = {XR_TYPE_SPACE_LOCATION};
+-                    constexpr XrSpaceLocationFlags located =
+-                        XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+-                    pose.valid = XR_SUCCEEDED(xrLocateSpace(gripSpaces_[hand], appSpace_, asked, &location)) &&
+-                                 (location.locationFlags & located) == located;
+-                    memcpy(pose.values, &location.pose.position, sizeof(location.pose.position));
+-                    memcpy(pose.values + 3, &location.pose.orientation, sizeof(location.pose.orientation));
+-                    return pose;
+-                });
++                const bool updated = detectors[hand].Check(
++                    time, moving, [&](int64_t asked) { return locateGrip(hand, asked); });
+                 updates[hand] += updated;
+                 due = due || updated;
+             }
+@@ -5799,6 +5813,10 @@ void XrApp::ControllerSampleThreadMain()
+                 SampleController(hand, time, sample);
+                 sentNs[hand] = time;
+                 last.hands[hand] = sample.hands[hand];
++                if (recordSettledPoses_)
++                {
++                    lookups[0].push_back({time, hand});
++                }
+             }
+         }
+ 
+@@ -5823,6 +5841,34 @@ void XrApp::ControllerSampleThreadMain()
+         {
+             packets += trackingSender_->Send(sample);
+         }
++        for (int turn = 0; turn < 2; ++turn)
++        {
++            while (!lookups[turn].empty() && time - lookups[turn].front().time >= kSettledAfterNs[turn])
++            {
++                const Lookup lookup = lookups[turn].front();
++                lookups[turn].pop_front();
++                const DetectorPose pose = locateGrip(lookup.hand, lookup.time);
++                if (!pose.valid)
++                {
++                    continue;
++                }
++                protocol::SettledPose& entry = settled.emplace_back();
++                entry.sampleTimeNs = lookup.time;
++                entry.hand = static_cast<uint32_t>(lookup.hand);
++                entry.laterUs = static_cast<uint32_t>((time - lookup.time) / 1000);
++                memcpy(entry.gripPosition, pose.values, sizeof(entry.gripPosition));
++                memcpy(entry.gripOrientation, pose.values + 3, sizeof(entry.gripOrientation));
++                if (turn == 0)
++                {
++                    lookups[1].push_back(lookup);
++                }
++                if (settled.size() == protocol::MAX_SETTLED_POSES)
++                {
++                    trackingSender_->Send(settled);
++                    settled.clear();
++                }
++            }
++        }
+ 
+         const int64_t nowNs = SteadyClockNowNs();
+         if (nowNs - reportNs >= 10'000'000'000)
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index 3849940..120859c 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -182,6 +182,7 @@ class XrApp
+     std::thread controllerSampler_;
+     std::atomic<bool> stopControllerSampling_{false};
+     std::atomic<bool> sessionFocused_{false};
++    std::atomic<bool> recordSettledPoses_{false};
+     std::atomic<int> controllerSampleRateHz_{0};  // -1 on updates, 0 if the server does not ask
+     bool foveationAvailable_ = false;
+     bool passthroughExtensionAvailable_ = false;
+diff --git a/common/ControllerSamples.h b/common/ControllerSamples.h
+index ff73086..d3d87d5 100644
+--- a/common/ControllerSamples.h
++++ b/common/ControllerSamples.h
+@@ -44,4 +44,21 @@ struct ControllerSample
+     ControllerSampleHand hands[2];
+ };
+ 
++// For recordings (OXRSYS_INPUT_TRACE): the headset still corrects a pose after its time has passed, so the
++// client looks each sampled pose up again later. In records of up to MAX_SETTLED_POSES.
++constexpr uint32_t SERVER_FEATURE_SETTLED_POSES = 0x08000000;
++constexpr uint32_t CLIENT_CAPABILITY_SETTLED_POSES = 0x08000000;
++constexpr TcpRecordType TCP_RECORD_SETTLED_POSES = static_cast<TcpRecordType>(0x00C1);
++constexpr size_t MAX_SETTLED_POSES = 32;
++
++struct SettledPose
++{
++    int64_t sampleTimeNs = 0; // of the ControllerSample
++    uint32_t hand = 0;
++    uint32_t laterUs = 0; // how long after that time it was looked up
++    float gripPosition[3] = {};
++    float gripOrientation[4] = {};
++    uint32_t reserved = 0;
++};
++
+ } // namespace oxr::protocol
+diff --git a/runtime/src/ControllerHistory.cpp b/runtime/src/ControllerHistory.cpp
+index 213690e..43b4a31 100644
+--- a/runtime/src/ControllerHistory.cpp
++++ b/runtime/src/ControllerHistory.cpp
+@@ -103,12 +103,18 @@ glm::vec3 MeanVelocity(const Line& line, float horizonSeconds)
+ 
+ ControllerHistory::ControllerHistory()
+ {
+-    if (const char* path = std::getenv("OXRSYS_INPUT_TRACE"); path != nullptr && *path != '\0')
++    if (const char* path = TracePath())
+     {
+         trace_ = std::fopen(path, "w");
+     }
+ }
+ 
++const char* ControllerHistory::TracePath()
++{
++    const char* path = std::getenv("OXRSYS_INPUT_TRACE");
++    return path != nullptr && *path != '\0' ? path : nullptr;
++}
++
+ ControllerHistory::~ControllerHistory()
+ {
+     if (trace_ != nullptr)
+@@ -223,6 +229,19 @@ void ControllerHistory::Add(const ControllerSample& sample, int64_t receiveTimeN
+     }
+ }
+ 
++void ControllerHistory::TraceSettled(const SettledPose& pose)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (trace_ != nullptr)
++    {
++        const float* p = pose.gripPosition;
++        const float* q = pose.gripOrientation;
++        std::fprintf(trace_, "P %lld %u %u %.7g %.7g %.7g %.8g %.8g %.8g %.8g\n",
++                     static_cast<long long>(pose.sampleTimeNs), pose.hand, pose.laterUs, p[0], p[1], p[2], q[0],
++                     q[1], q[2], q[3]);
++    }
++}
++
+ void ControllerHistory::AddFrame(const TrackingPacket& packet, int64_t receiveTimeNs)
+ {
+     std::lock_guard<std::mutex> lock(mutex_);
+diff --git a/runtime/src/ControllerHistory.h b/runtime/src/ControllerHistory.h
+index 15e17fb..072520e 100644
+--- a/runtime/src/ControllerHistory.h
++++ b/runtime/src/ControllerHistory.h
+@@ -42,6 +42,9 @@ class ControllerHistory
+     void SetStrength(float strength); // 0 to 1, how much of the motion to predict
+     void Clear();
+     void Add(const oxr::protocol::ControllerSample& sample, int64_t receiveTimeNs);
++    // The file that OXRSYS_INPUT_TRACE names for a recording of all this, or null.
++    static const char* TracePath();
++    void TraceSettled(const oxr::protocol::SettledPose& pose);
+     // The packet of a headset frame, for the clocks and to compare its age.
+     void AddFrame(const oxr::protocol::TrackingPacket& packet, int64_t receiveTimeNs);
+ 
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index d6c0e99..14ec598 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -991,6 +991,10 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+         announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CONTROLLER_SAMPLES;
+         announce.reserved = config.inputRateHz < 0 ? oxr::protocol::CONTROLLER_SAMPLE_RATE_AUTO
+                                                    : static_cast<uint8_t>(config.inputRateHz / 10);
++        if (ControllerHistory::TracePath() != nullptr)
++        {
++            announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_SETTLED_POSES;
++        }
+     }
+ 
+     announce.audioPort = oxr::protocol::AUDIO_PORT;
+@@ -1321,6 +1325,11 @@ void StreamingServer::TcpTrackingThread()
+             {
+                 trackingReceiver_->InjectControllerSample(payload.data(), payload.size());
+             }
++            else if (header.type == oxr::protocol::TCP_RECORD_SETTLED_POSES &&
++                     trackingReceiver_ != nullptr && clientUsesUsbAdb_.load())
++            {
++                trackingReceiver_->InjectSettledPoses(payload.data(), payload.size());
++            }
+         }
+ 
+         bool shouldClose = true;
+diff --git a/runtime/src/TrackingReceiver.cpp b/runtime/src/TrackingReceiver.cpp
+index 3ad0434..388b7b3 100644
+--- a/runtime/src/TrackingReceiver.cpp
++++ b/runtime/src/TrackingReceiver.cpp
+@@ -356,6 +356,16 @@ void TrackingReceiver::InjectControllerSample(const uint8_t* data, size_t size)
+     }
+ }
+ 
++void TrackingReceiver::InjectSettledPoses(const uint8_t* data, size_t size)
++{
++    oxr::protocol::SettledPose pose;
++    for (; data != nullptr && size >= sizeof(pose); data += sizeof(pose), size -= sizeof(pose))
++    {
++        memcpy(&pose, data, sizeof(pose));
++        controllerHistory_.TraceSettled(pose);
++    }
++}
++
+ void TrackingReceiver::StorePayload(const uint8_t* data, size_t size, const uint32_t* udpSource)
+ {
+     if (data == nullptr || size < kMinTrackingPacketSize)
+diff --git a/runtime/src/TrackingReceiver.h b/runtime/src/TrackingReceiver.h
+index c8a2b93..de4a779 100644
+--- a/runtime/src/TrackingReceiver.h
++++ b/runtime/src/TrackingReceiver.h
+@@ -48,6 +48,7 @@ class TrackingReceiver
+ 
+     // A controller sample of the client's input thread, from the same connection.
+     void InjectControllerSample(const uint8_t* data, size_t size);
++    void InjectSettledPoses(const uint8_t* data, size_t size);
+ 
+     // A UDP tracking datagram. It is stored only when its source is the connected client's
+     // address (see SetClientAddress); any other sender is ignored.
+diff --git a/tests/TestControllerHistory.cpp b/tests/TestControllerHistory.cpp
+index aed9799..da88062 100644
+--- a/tests/TestControllerHistory.cpp
++++ b/tests/TestControllerHistory.cpp
+@@ -181,4 +181,5 @@ TEST_CASE("ControllerSample keeps its layout", "[protocol]")
+ {
+     CHECK(offsetof(ControllerSample, hands) == 16);
+     CHECK(sizeof(ControllerSample) == 176);
++    CHECK(sizeof(SettledPose) == 48);
+ }

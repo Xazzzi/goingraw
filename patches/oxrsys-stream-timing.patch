@@ -1,0 +1,883 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fdf7597..a7bf8f1 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -186,6 +186,7 @@ add_executable(oxrsys_runtime_tests
+     tests/TestPacingThreadPolicy.cpp
+     tests/TestPacketPacer.cpp
+     tests/TestStreamingReconfigure.cpp
++    tests/TestFramePhaseLock.cpp
+     tests/TestSnapshotLeasePool.cpp
+     tests/TestSnapshotWaitPolicy.cpp
+     tests/TestSwapchainCreateValidation.cpp
+diff --git a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp b/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
+index 8ad6e2e..fad3fb4 100644
+--- a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
++++ b/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
+@@ -288,6 +288,7 @@ uint32_t VideoDecoder::FlushOutputToSurface(int64_t timeoutUs)
+             break;  // No more output buffers available
+         }
+ 
++        MarkDecoded(info.presentationTimeUs, SteadyClockNowNs());
+         // Release to surface (render = true) so AImageReader receives the frame
+         AMediaCodec_releaseOutputBuffer(codec_, bufferIndex, true);
+         releasedCount++;
+@@ -318,6 +319,7 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
+         return false;
+     }
+ 
++    const int64_t neededTimeNs = SteadyClockNowNs();
+     // Acquire the latest decoded image (drops older images automatically)
+     AImage* nextImage = nullptr;
+     media_status_t status = AImageReader_acquireLatestImage(imageReader_, &nextImage);
+@@ -403,6 +405,8 @@ bool VideoDecoder::AcquireFrame(DecodedFrame* outFrame, void (*beforeReleasePrev
+         outFrame->localReceiveTimeNs = metadata.receiveTimeNs;
+         outFrame->localSubmitTimeNs = metadata.submitTimeNs;
+         outFrame->alphaBlend = metadata.alphaBlend;
++        outFrame->localDecodedTimeNs = metadata.decodedTimeNs;
++        outFrame->localNeededTimeNs = neededTimeNs;
+     }
+ 
+     return true;
+@@ -435,13 +439,26 @@ void VideoDecoder::RememberSubmittedFrame(int64_t presentationTimeUs, int64_t re
+         }
+     }
+ 
+-    pendingFrames_.push_back({presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend});
++    pendingFrames_.push_back({presentationTimeUs, receiveTimeNs, submitTimeNs, alphaBlend, 0});
+     while (pendingFrames_.size() > 64)
+     {
+         pendingFrames_.pop_front();
+     }
+ }
+ 
++void VideoDecoder::MarkDecoded(int64_t presentationTimeUs, int64_t decodedTimeNs)
++{
++    std::lock_guard<std::mutex> lock(metadataMutex_);
++    for (PendingFrameMetadata& metadata : pendingFrames_)
++    {
++        if (metadata.presentationTimeUs == presentationTimeUs)
++        {
++            metadata.decodedTimeNs = decodedTimeNs;
++            return;
++        }
++    }
++}
++
+ bool VideoDecoder::ConsumeSubmittedFrameMetadata(int64_t presentationTimeUs,
+                                                  PendingFrameMetadata* outMetadata)
+ {
+diff --git a/clients/android-vr/app/src/main/cpp/VideoDecoder.h b/clients/android-vr/app/src/main/cpp/VideoDecoder.h
+index b4fad14..7b813dd 100644
+--- a/clients/android-vr/app/src/main/cpp/VideoDecoder.h
++++ b/clients/android-vr/app/src/main/cpp/VideoDecoder.h
+@@ -64,6 +64,8 @@ class VideoDecoder
+         int64_t localAcquireTimeNs = 0;
+         uint32_t skippedFramesBeforeAcquire = 0;
+         bool alphaBlend = false;
++        int64_t localDecodedTimeNs = 0; // 0 if unknown
++        int64_t localNeededTimeNs = 0;  // when the render loop asked for a frame
+     };
+ 
+     // Get the next decoded frame (returns false if no frame ready).
+@@ -86,6 +88,7 @@ class VideoDecoder
+         int64_t receiveTimeNs = 0;
+         int64_t submitTimeNs = 0;
+         bool alphaBlend = false;
++        int64_t decodedTimeNs = 0;
+     };
+ 
+     // Dequeue all available output buffers and render them to the surface
+@@ -93,6 +96,7 @@ class VideoDecoder
+     void OutputThreadMain();
+     void RememberSubmittedFrame(int64_t presentationTimeUs, int64_t receiveTimeNs, int64_t submitTimeNs,
+                                 bool alphaBlend);
++    void MarkDecoded(int64_t presentationTimeUs, int64_t decodedTimeNs);
+     bool ConsumeSubmittedFrameMetadata(int64_t presentationTimeUs, PendingFrameMetadata* outMetadata);
+ 
+     AMediaCodec* codec_ = nullptr;
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.cpp b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+index 48f59bf..3d32754 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.cpp
++++ b/clients/android-vr/app/src/main/cpp/XrApp.cpp
+@@ -2325,6 +2325,7 @@ void XrApp::ResetConnection(const char* reason)
+     serverFoveationEyeCentered_ = false;
+     clientUpscalingEnabled_ = false;
+     serverMixedRealityPassthroughEnabled_ = false;
++    serverWantsDisplayTiming_ = false;
+     serverCurrentTimeControllers_ = false;
+     hasObservedProtocolAlphaFrame_ = false;
+     loggedTransparentClearFallback_ = false;
+@@ -2661,6 +2662,7 @@ void XrApp::ConfigureServerConnection(const protocol::ServerAnnounce& server,
+         (server.serverFeatures & protocol::SERVER_FEATURE_FOVEATION_EYE_CENTER) != 0;
+     serverCurrentTimeControllers_ =
+         (server.serverFeatures & protocol::SERVER_FEATURE_CURRENT_TIME_CONTROLLERS) != 0;
++    serverWantsDisplayTiming_ = (server.serverFeatures & protocol::SERVER_FEATURE_DISPLAY_TIMING) != 0;
+     clientUpscalingEnabled_ =
+         (server.serverFeatures & protocol::SERVER_FEATURE_CLIENT_UPSCALING) != 0 &&
+         server.clientUpscalingMode != protocol::ClientUpscalingMode::Off;
+@@ -2907,7 +2909,8 @@ void XrApp::SendClientConnect(const char* serverIp)
+         protocol::CLIENT_CAPABILITY_FOVEATED_ENCODING |
+         protocol::CLIENT_CAPABILITY_FOVEATION_EYE_CENTER |
+         protocol::CLIENT_CAPABILITY_CLIENT_UPSCALING |
+-        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE;
++        protocol::CLIENT_CAPABILITY_STREAM_RECONFIGURE |
++        protocol::CLIENT_CAPABILITY_DISPLAY_TIMING;
+     if (foveationAvailable_ && foveationConfigurationAvailable_ && swapchainUpdateAvailable_)
+     {
+         connect.clientCapabilities |= protocol::CLIENT_CAPABILITY_CLIENT_FOVEATION;
+@@ -3475,6 +3478,36 @@ void XrApp::SendLatencyReport()
+     lastLatencyReportTime_ = now;
+ }
+ 
++void XrApp::AddDisplayTimingSample(const VideoDecoder::DecodedFrame& frame)
++{
++    if (!serverWantsDisplayTiming_ || !IsConnected())
++    {
++        displayTiming_ = {};
++        return;
++    }
++    if (frame.localDecodedTimeNs > 0 && frame.localNeededTimeNs >= frame.localDecodedTimeNs)
++    {
++        displayTiming_.samples[displayTiming_.sampleCount++] = {
++            frame.presentationTimeUs * 1000,
++            static_cast<int32_t>((frame.localNeededTimeNs - frame.localDecodedTimeNs) / 1000),
++            frame.skippedFramesBeforeAcquire};
++    }
++    if (displayTiming_.sampleCount < protocol::DISPLAY_TIMING_MAX_SAMPLES)
++    {
++        return;
++    }
++    displayTiming_.displayPeriodNs = static_cast<uint32_t>(predictedDisplayPeriodNs_);
++    if (transportMode_ == TransportMode::UsbAdbTcp)
++    {
++        SendTcpRecord(controlTcpSocket_, protocol::TcpRecordType::Control, &displayTiming_, sizeof(displayTiming_));
++    }
++    else if (controlSocket_ >= 0)
++    {
++        send(controlSocket_, &displayTiming_, sizeof(displayTiming_), MSG_DONTWAIT);
++    }
++    displayTiming_ = {};
++}
++
+ void XrApp::RequestKeyframe(uint32_t reasonFlags, uint32_t detail)
+ {
+     const bool usbAdb = transportMode_ == TransportMode::UsbAdbTcp;
+@@ -3917,6 +3950,8 @@ void XrApp::RunFrame()
+ 
+         protocol::TrackingPacket trackingPacket =
+             BuildTrackingPacket(frameState.predictedDisplayTime);
++        // Before the video is drawn, which takes about a millisecond that the pose would age.
++        SendTracking(trackingPacket);
+ 
+         // Render to swapchains
+         const bool renderedVideo = RenderFrame(frameState.predictedDisplayTime);
+@@ -4007,9 +4042,6 @@ void XrApp::RunFrame()
+         projectionLayer.views = projectionViews;
+         layers[layerCount++] =
+             reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projectionLayer);
+-
+-        // Send tracking data
+-        SendTracking(trackingPacket);
+     }
+ 
+     // xrEndFrame
+@@ -4095,6 +4127,7 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
+             lastFrameSubmitTimeNs_ = frame.localSubmitTimeNs;
+             lastFrameAcquireTimeNs_ = frame.localAcquireTimeNs;
+             skippedDecodedFrames_ += frame.skippedFramesBeforeAcquire;
++            AddDisplayTimingSample(frame);
+ 
+             NetworkReceiver::RenderPose matchedRenderPose = {};
+             bool usedRenderPoseFallback = false;
+@@ -4293,6 +4326,7 @@ bool XrApp::RenderFrame(XrTime predictedDisplayTime)
+                     reusingPresentedFrame = true;
+                     presentedVideoFrame_.consecutiveReuses++;
+                     staleFrameReusesSinceLastReport_++;
++                    displayTiming_.repeatedFrames++;
+ 
+                     const bool canUseReprojectedPose =
+                         clientReprojectionMode_ != protocol::ClientReprojectionMode::Off &&
+diff --git a/clients/android-vr/app/src/main/cpp/XrApp.h b/clients/android-vr/app/src/main/cpp/XrApp.h
+index 9dee059..7069898 100644
+--- a/clients/android-vr/app/src/main/cpp/XrApp.h
++++ b/clients/android-vr/app/src/main/cpp/XrApp.h
+@@ -26,6 +26,7 @@
+ #include "QuestShellInteraction.h"
+ #include "TrackingSender.h"
+ #include "VideoDecoder.h"
++#include <DisplayTiming.h>
+ 
+ struct android_app;
+ 
+@@ -124,6 +125,7 @@ class XrApp
+     void ApplyStreamConfigParameters(const protocol::StreamConfigUpdate& update);
+     void SendStreamConfigAck(const protocol::StreamConfigUpdate& update, uint8_t status);
+     void SendLatencyReport();
++    void AddDisplayTimingSample(const VideoDecoder::DecodedFrame& frame);
+     void RequestKeyframe(uint32_t reasonFlags, uint32_t detail);
+     float GetCurrentRefreshRateHz() const;
+     void OnNalUnitReceived(const uint8_t* data, size_t size,
+@@ -331,6 +333,8 @@ class XrApp
+     bool clientUpscalingEnabled_ = false;
+     bool serverMixedRealityPassthroughEnabled_ = false;
+     std::atomic<bool> serverCurrentTimeControllers_{false};  // Set by discovery, read by render
++    std::atomic<bool> serverWantsDisplayTiming_{false};
++    protocol::DisplayTiming displayTiming_;  // Render thread only
+     bool hasObservedProtocolAlphaFrame_ = false;
+     bool loggedTransparentClearFallback_ = false;
+     float foveationCenterSizeX_ = 1.0f;
+diff --git a/common/DisplayTiming.h b/common/DisplayTiming.h
+new file mode 100644
+index 0000000..690f863
+--- /dev/null
++++ b/common/DisplayTiming.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++// goingraw: lets the runtime keep its frame timing in step with the headset's display.
++// The client sends DisplayTiming on the control channel only to a server that sets the feature bit.
++namespace oxr::protocol
++{
++
++constexpr uint32_t SERVER_FEATURE_DISPLAY_TIMING = 0x40000000;
++constexpr uint32_t CLIENT_CAPABILITY_DISPLAY_TIMING = 0x40000000;
++constexpr uint8_t CONTROL_TYPE_DISPLAY_TIMING = 0xC0;
++constexpr uint32_t DISPLAY_TIMING_MAX_SAMPLES = 24;
++
++struct DisplayTimingSample
++{
++    int64_t presentationTimeNs = 0; // of the video frame, on the server's clock
++    int32_t slackUs = 0;            // from the end of decoding to the refresh that took the frame
++    uint32_t skippedFrames = 0;     // decoded frames that this one replaced unseen
++};
++
++struct DisplayTiming
++{
++    uint8_t type = CONTROL_TYPE_DISPLAY_TIMING;
++    uint8_t sampleCount = 0;
++    uint16_t repeatedFrames = 0; // refreshes without a new frame since the last report
++    uint32_t displayPeriodNs = 0;
++    DisplayTimingSample samples[DISPLAY_TIMING_MAX_SAMPLES] = {}; // only sampleCount of them are sent
++};
++
++constexpr size_t DisplayTimingSize(uint32_t sampleCount)
++{
++    return offsetof(DisplayTiming, samples) + sampleCount * sizeof(DisplayTimingSample);
++}
++
++} // namespace oxr::protocol
+diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
+index 44c7668..9e1091d 100644
+--- a/runtime/oxrsys-runtime.toml
++++ b/runtime/oxrsys-runtime.toml
+@@ -121,6 +121,10 @@ client_reprojection = "pose"
+ # by the headset) or "current" (now; needs a headset app that supports it). Restart to apply.
+ controller_sample_time = "display"
+ 
++# Clock that paces the app's frames: "headset" follows the headset's display (needs a headset app
++# that reports its timing, otherwise like "mac"), "mac" runs freely at the display's nominal rate.
++frame_timing = "headset"
++
+ # Adaptive bitrate mode: "off", "bitrate", or "full".
+ # "full" may select live streaming resolution profiles on reliable USB TCP.
+ abr_mode = "bitrate"
+diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
+index 3e8df6b..94b7f59 100644
+--- a/runtime/src/Config.cpp
++++ b/runtime/src/Config.cpp
+@@ -605,6 +605,15 @@ ConfigValues ParseConfigToml(std::istream& input, const ConfigValues& defaults,
+                 values.controllerSampleTime = value;
+             }
+         }
++        else if (key == "frame_timing")
++        {
++            value = ParseString(value);
++            if (value == "headset" || value == "mac")
++            {
++                known = true;
++                values.frameTiming = value;
++            }
++        }
+         else if (key == "abr_mode")
+         {
+             value = ParseString(value);
+diff --git a/runtime/src/Config.h b/runtime/src/Config.h
+index 90a8c9b..7838954 100644
+--- a/runtime/src/Config.h
++++ b/runtime/src/Config.h
+@@ -58,6 +58,7 @@ struct ConfigValues
+     float clientSharpening = 0.0f;   // Headset contrast-adaptive sharpen strength (0.0-1.0); 0 = off
+     std::string clientReprojectionMode = "pose"; // "off", "pose", "pose_warp"
+     std::string controllerSampleTime = "display"; // "display", "current"
++    std::string frameTiming = "headset"; // "headset", "mac"
+     std::string abrMode = "bitrate"; // "off", "bitrate", "full"
+     bool passthroughEnabled = false;  // Keep headset passthrough available for streaming
+     bool appAlphaBlendPassthrough = false; // Advertise OpenXR alpha blend for explicit MR apps
+diff --git a/runtime/src/FramePhaseLock.h b/runtime/src/FramePhaseLock.h
+new file mode 100644
+index 0000000..1757b80
+--- /dev/null
++++ b/runtime/src/FramePhaseLock.h
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#pragma once
++
++#include <DisplayTiming.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <mutex>
++#include <vector>
++
++namespace oxrsys
++{
++
++// Keeps xrWaitFrame in step with the headset's display, whose clock differs slightly from this one.
++// The headset reports how long each frame lay decoded before a refresh took it (its slack), and the
++// frame period is stretched or shrunk a little so that nearly all frames are ready kMarginNs early.
++//
++// Encoding time jumps by milliseconds as the media engine changes speed, so the loop is lopsided: it
++// leaves too little slack quickly, but gives up spare slack slowly, as the next jump may need it.
++class FramePhaseLock
++{
++public:
++    static constexpr double kMarginNs = 2.0e6;
++    static constexpr double kMissMarginNs = 1.0e6;  // before the slack of a whole period, where frames just miss a refresh
++    static constexpr double kMaxPhaseStep = 0.004;  // of the period, per frame
++    static constexpr double kMaxRateError = 0.001;  // between the two clocks
++    static constexpr double kFastSeconds = 0.7;
++    static constexpr double kSlowSeconds = 15;
++    static constexpr int64_t kReportTimeoutNs = 1'000'000'000;
++
++    struct Status
++    {
++        bool locked = false;
++        double slackMs = 0; // mean
++        double targetMs = 0;
++        double rateErrorPpm = 0; // how much longer than nominal the headset's period is
++        uint32_t repeatedFrames = 0;
++    };
++
++    void Reset()
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        Clear();
++    }
++
++    // The frame grid started anew at startNs with this period; frames from before say nothing about it.
++    void Restart(int64_t startNs, std::chrono::nanoseconds period)
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        Clear();
++        startNs_ = startNs;
++        periodNs_ = static_cast<double>(period.count());
++    }
++
++    void Report(const oxr::protocol::DisplayTiming& report, int64_t nowNs)
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        status_.repeatedFrames += report.repeatedFrames;
++        if (periodNs_ <= 0 || std::abs(report.displayPeriodNs / periodNs_ - 1.0) > 0.02)
++        {
++            return;
++        }
++
++        // Slack wraps from 0 to a whole period when a frame just misses its refresh, hence the circle.
++        slacks_.clear();
++        double x = 0;
++        double y = 0;
++        const uint32_t count = std::min<uint32_t>(report.sampleCount, oxr::protocol::DISPLAY_TIMING_MAX_SAMPLES);
++        for (uint32_t i = 0; i < count; ++i)
++        {
++            const oxr::protocol::DisplayTimingSample& sample = report.samples[i];
++            if (sample.presentationTimeNs < startNs_)
++            {
++                continue;
++            }
++            const double slack = sample.slackUs * 1.0e3;
++            slacks_.push_back(slack);
++            x += std::cos(slack * 2 * kPi / periodNs_);
++            y += std::sin(slack * 2 * kPi / periodNs_);
++        }
++        if (slacks_.size() < 4 || std::hypot(x, y) < 0.3 * static_cast<double>(slacks_.size()))
++        {
++            return;
++        }
++        double mean = std::atan2(y, x) * periodNs_ / (2 * kPi);
++        mean += mean < 0 ? periodNs_ : 0;
++        for (double& slack : slacks_)
++        {
++            slack = Fold(slack - mean);
++        }
++        std::sort(slacks_.begin(), slacks_.end());
++        const size_t outliers = slacks_.size() / 20;
++
++        const bool continuing = lastReportNs_ != 0 && nowNs - lastReportNs_ < kReportTimeoutNs;
++        const double seconds = continuing ? static_cast<double>(nowNs - lastReportNs_) / 1.0e9 : 0;
++        lastReportNs_ = nowNs;
++        const double weight = continuing ? std::min(seconds / 2.0, 1.0) : 1.0;
++        lateNs_ += (-slacks_[outliers] - lateNs_) * weight;
++        earlyNs_ += (slacks_[slacks_.size() - 1 - outliers] - earlyNs_) * weight;
++
++        double low = kMarginNs + lateNs_;
++        double high = periodNs_ - kMissMarginNs - earlyNs_;
++        if (low > high)
++        {
++            low = high = periodNs_ / 2;
++        }
++        const double error = mean - low;
++        double perSecond = error / (error < 0 ? kFastSeconds : kSlowSeconds);
++        perSecond += std::max(mean - high, 0.0) / kFastSeconds;
++
++        const double maxStep = kMaxPhaseStep * periodNs_;
++        const double maxRate = kMaxRateError * periodNs_;
++        const double proportional = perSecond * periodNs_ / 1.0e9;
++        if (std::abs(proportional + rateNs_) < maxStep)
++        {
++            // Critically damped on the slow side. The fast side settles at a small error, so it weighs more.
++            const double weighted = error < 0 ? 20 * error : error;
++            rateNs_ += weighted * seconds / (4 * kSlowSeconds * kSlowSeconds) * periodNs_ / 1.0e9;
++            rateNs_ = std::clamp(rateNs_, -maxRate, maxRate);
++        }
++        correctionNs_ = std::clamp(proportional + rateNs_, -maxStep, maxStep);
++
++        status_.locked = mean > low - 0.5e6 && mean < high + 0.5e6;
++        status_.slackMs = mean / 1.0e6;
++        status_.targetMs = low / 1.0e6;
++        status_.rateErrorPpm = rateNs_ / periodNs_ * 1.0e6;
++    }
++
++    // Added to the next frame period. Zero, so free running, without recent reports.
++    std::chrono::nanoseconds Correction(int64_t nowNs)
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (lastReportNs_ == 0 || nowNs - lastReportNs_ > kReportTimeoutNs)
++        {
++            correctionNs_ = 0;
++            status_.locked = false;
++        }
++        return std::chrono::nanoseconds(std::llround(correctionNs_));
++    }
++
++    Status TakeStatus()
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        const Status status = status_;
++        status_.repeatedFrames = 0;
++        return status;
++    }
++
++private:
++    static constexpr double kPi = 3.14159265358979323846;
++
++    // To the nearest equivalent within half a period of zero.
++    double Fold(double value) const { return value - periodNs_ * std::round(value / periodNs_); }
++
++    void Clear()
++    {
++        lastReportNs_ = 0;
++        lateNs_ = 0;
++        earlyNs_ = 0;
++        rateNs_ = 0;
++        correctionNs_ = 0;
++        status_ = {};
++    }
++
++    std::mutex mutex_;
++    int64_t startNs_ = 0;
++    double periodNs_ = 0;
++    int64_t lastReportNs_ = 0;
++    double lateNs_ = 0;  // how far the late frames stray from the mean
++    double earlyNs_ = 0; // and the early ones
++    double rateNs_ = 0;
++    double correctionNs_ = 0;
++    std::vector<double> slacks_;
++    Status status_;
++};
++
++} // namespace oxrsys
+diff --git a/runtime/src/Session.cpp b/runtime/src/Session.cpp
+index e4d28b2..3c64644 100644
+--- a/runtime/src/Session.cpp
++++ b/runtime/src/Session.cpp
+@@ -545,6 +545,9 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState*
+     {
+         targetRefreshHz = std::max(streamingServer_->GetTargetRefreshRateHz(), 1u);
+     }
++    // Kept past the unlock: streamingServerMutex_ must not be held across the sleep below.
++    const std::shared_ptr<oxrsys::FramePhaseLock> phaseLock =
++        streamingServer_ ? streamingServer_->GetFramePhaseLock() : nullptr;
+     streamingLock.unlock();
+ 
+     // Frame pacing: self-correcting absolute-deadline grid at the negotiated display
+@@ -565,6 +568,10 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState*
+         // First frame, or the negotiated refresh changed: (re)seed the grid.
+         pacingPeriod_ = targetFrameTime;
+         nextFrameDeadline_ = now + targetFrameTime;
++        if (phaseLock != nullptr)
++        {
++            phaseLock->Restart(now.time_since_epoch() / std::chrono::nanoseconds(1), targetFrameTime);
++        }
+     }
+     else
+     {
+@@ -574,12 +581,16 @@ XrResult Session::WaitFrame(const XrFrameWaitInfo* frameWaitInfo, XrFrameState*
+             now = std::chrono::steady_clock::now();
+         }
+         nextFrameDeadline_ += targetFrameTime;
++        if (phaseLock != nullptr)
++        {
++            nextFrameDeadline_ += phaseLock->Correction(now.time_since_epoch() / std::chrono::nanoseconds(1));
++        }
+ 
+-        // If we fell far behind (a hitch, a stall, or the app pausing), snap the grid
+-        // back to the present rather than firing a burst of catch-up frames.
++        // If we fell far behind (a hitch, a stall, or the app pausing), skip whole frames rather than
++        // firing a burst of catch-up frames. The grid keeps its phase against the headset's display.
+         if (now - nextFrameDeadline_ > 2 * targetFrameTime)
+         {
+-            nextFrameDeadline_ = now + targetFrameTime;
++            nextFrameDeadline_ += ((now - nextFrameDeadline_) / targetFrameTime + 1) * targetFrameTime;
+         }
+     }
+ 
+diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
+index 41237ae..876372e 100644
+--- a/runtime/src/StreamingServer.cpp
++++ b/runtime/src/StreamingServer.cpp
+@@ -970,6 +970,10 @@ oxr::protocol::ServerAnnounce StreamingServer::BuildServerAnnounce(
+     {
+         announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_CURRENT_TIME_CONTROLLERS;
+     }
++    if (config.frameTiming == "headset")
++    {
++        announce.serverFeatures |= oxr::protocol::SERVER_FEATURE_DISPLAY_TIMING;
++    }
+     // Occlusion is configured separately from support advertisement. Keep it
+     // fail-closed until a valid app depth layer, headset depth, or scene mesh
+     // source is connected to the compositor path.
+@@ -2311,6 +2315,7 @@ void StreamingServer::HandleClientDisconnect()
+         return;
+     }
+     oxrsys::StatusLog()->info("headset disconnected");
++    framePhaseLock_->Reset();
+     if (trackingReceiver_ != nullptr)
+     {
+         trackingReceiver_->SetClientAddress(0);
+@@ -2510,6 +2515,28 @@ void StreamingServer::FollowDisplayRate()
+     }
+ }
+ 
++void StreamingServer::HandleDisplayTiming(const uint8_t* data, size_t size)
++{
++    oxr::protocol::DisplayTiming report = {};
++    memcpy(&report, data, std::min(size, sizeof(report)));
++    if (Config::Get().GetValues().frameTiming != "headset" ||
++        size < oxr::protocol::DisplayTimingSize(report.sampleCount))
++    {
++        return;
++    }
++    const int64_t nowNs = SteadyClockNowNs();
++    framePhaseLock_->Report(report, nowNs);
++
++    if (nowNs - lastDisplayTimingLogNs_ >= 10'000'000'000)
++    {
++        lastDisplayTimingLogNs_ = nowNs;
++        const oxrsys::FramePhaseLock::Status status = framePhaseLock_->TakeStatus();
++        spdlog::info("StreamingServer: headset timing {} slack={:.2f}ms target={:.2f}ms clock={:+.0f}ppm repeats={}",
++                     status.locked ? "locked" : "not locked", status.slackMs, status.targetMs,
++                     status.rateErrorPpm, status.repeatedFrames);
++    }
++}
++
+ void StreamingServer::HandleKeyframeRequest(const oxr::protocol::RequestKeyframe& request)
+ {
+     requestKeyframeCount_.fetch_add(1);
+@@ -2893,6 +2920,10 @@ void StreamingServer::HandleControlPayload(const uint8_t* data, size_t size)
+     {
+         HandleStreamConfigAck(*reinterpret_cast<const oxr::protocol::StreamConfigAck*>(data));
+     }
++    else if (type == oxr::protocol::CONTROL_TYPE_DISPLAY_TIMING && size >= oxr::protocol::DisplayTimingSize(0))
++    {
++        HandleDisplayTiming(data, size);
++    }
+ }
+ 
+ void StreamingServer::UpdatePredictionHorizon()
+diff --git a/runtime/src/StreamingServer.h b/runtime/src/StreamingServer.h
+index 8c61cdd..ee14071 100644
+--- a/runtime/src/StreamingServer.h
++++ b/runtime/src/StreamingServer.h
+@@ -21,6 +21,7 @@
+ #include "PacketPacer.h"
+ #include "RuntimeSockets.h"
+ #include "GraphicsTypes.h"
++#include "FramePhaseLock.h"
+ #include "StreamingAbr.h"
+ #include "StreamingFoveationSnapshot.h"
+ #include "StreamingFrameQueue.h"
+@@ -98,6 +99,8 @@ class StreamingServer
+     // Access to tracking receiver (for InputManager integration)
+     TrackingReceiver* GetTrackingReceiver() { return trackingReceiver_.get(); }
+ 
++    std::shared_ptr<oxrsys::FramePhaseLock> GetFramePhaseLock() const { return framePhaseLock_; }
++
+ private:
+     using SocketHandle = oxrsys::runtime_socket::SocketHandle;
+ 
+@@ -200,6 +203,7 @@ class StreamingServer
+     void HandleStreamConfigAck(const oxr::protocol::StreamConfigAck& ack);
+     void HandleNackRequest(const oxr::protocol::NackRequest& request);
+     void HandleControlPayload(const uint8_t* data, size_t size);
++    void HandleDisplayTiming(const uint8_t* data, size_t size);
+     void UpdatePredictionHorizon();
+     void TickPendingStreamConfigTimeout(int64_t nowNs);
+     void MaybeRequestStreamReconfigure(float targetResolutionScale);
+@@ -357,4 +361,7 @@ class StreamingServer
+ 
+     // Frame sending state
+     uint32_t frameIndex_ = 0;
++
++    const std::shared_ptr<oxrsys::FramePhaseLock> framePhaseLock_ = std::make_shared<oxrsys::FramePhaseLock>();
++    int64_t lastDisplayTimingLogNs_ = 0; // control thread only
+ };
+diff --git a/tests/TestConfig.cpp b/tests/TestConfig.cpp
+index 672f1b0..9b71c38 100644
+--- a/tests/TestConfig.cpp
++++ b/tests/TestConfig.cpp
+@@ -478,3 +478,12 @@ refresh_rate_hz 90
+         "line 5: abr_mode = \"of\"", "line 6: bitrate_mbps = 5000", "line 7: bitrate = 90",
+         "line 8: client_upscaling = ture", "line 10: pacing_thread = \"fast\"", "line 11: refresh_rate_hz 90"});
+ }
++
++TEST_CASE("Config parser reads frame_timing", "[config]")
++{
++    std::istringstream input("[streaming]\nframe_timing = \"mac\"\n");
++    const ConfigValues values = ParseConfigToml(input);
++    CHECK(values.frameTiming == "mac");
++    std::istringstream invalid("[streaming]\nframe_timing = \"moon\"\n");
++    CHECK(ParseConfigToml(invalid).frameTiming == "headset");
++}
+diff --git a/tests/TestFramePhaseLock.cpp b/tests/TestFramePhaseLock.cpp
+new file mode 100644
+index 0000000..e636d89
+--- /dev/null
++++ b/tests/TestFramePhaseLock.cpp
+@@ -0,0 +1,208 @@
++// SPDX-License-Identifier: MPL-2.0
++
++#include <catch2/catch_approx.hpp>
++#include <catch2/catch_test_macros.hpp>
++
++#include "FramePhaseLock.h"
++
++#include <cstring>
++#include <random>
++
++namespace
++{
++using oxr::protocol::DisplayTiming;
++
++// The runtime's frame grid against a headset with its own clock. Frames are ready latencyNs after
++// their deadline, give or take jitter; each refresh takes the newest ready one.
++struct Simulation
++{
++    double latencyNs = 25.0e6;
++    double periodNs = 1.0e9 / 120;
++    double displayPeriodNs = 1.0e9 / 119.98;
++    double jitterNs = 0;
++    bool reports = true;
++    bool corrects = true;
++    double frame = 1.0e9;
++    double refresh = 1.0e9;
++    double lastReady = 0;
++    double largestStepNs = 0;
++    uint32_t repeats = 0;
++    std::mt19937 random{1};
++    std::vector<std::pair<double, double>> decoded; // frame time, ready time
++    std::vector<double> slacks;
++    DisplayTiming report;
++    oxrsys::FramePhaseLock lock;
++
++    Simulation() { Restart(); }
++
++    void Restart()
++    {
++        lock.Restart(int64_t(frame), std::chrono::nanoseconds(int64_t(periodNs)));
++    }
++
++    void Run(double seconds)
++    {
++        repeats = 0;
++        slacks.clear();
++        largestStepNs = 0;
++        for (const double end = refresh + seconds * 1.0e9; refresh < end; refresh += displayPeriodNs)
++        {
++            while (frame <= refresh)
++            {
++                std::normal_distribution<double> noise(0, jitterNs > 0 ? jitterNs : 1);
++                lastReady = std::max(lastReady, frame + latencyNs + (jitterNs > 0 ? noise(random) : 0));
++                decoded.emplace_back(frame, lastReady);
++                const double step = double(lock.Correction(int64_t(frame)).count());
++                largestStepNs = std::max(largestStepNs, std::abs(step));
++                frame += double(int64_t(periodNs)) + (corrects ? step : 0);
++            }
++            Show();
++        }
++    }
++
++    void Show()
++    {
++        size_t ready = 0;
++        while (ready < decoded.size() && decoded[ready].second <= refresh)
++        {
++            ++ready;
++        }
++        if (ready == 0)
++        {
++            ++repeats;
++            ++report.repeatedFrames;
++            return;
++        }
++        const auto [time, readyTime] = decoded[ready - 1];
++        decoded.erase(decoded.begin(), decoded.begin() + long(ready));
++        slacks.push_back((refresh - readyTime) / 1.0e6);
++        report.displayPeriodNs = uint32_t(displayPeriodNs);
++        report.samples[report.sampleCount++] = {int64_t(time), int32_t((refresh - readyTime) / 1.0e3), uint32_t(ready - 1)};
++        if (report.sampleCount == oxr::protocol::DISPLAY_TIMING_MAX_SAMPLES)
++        {
++            if (reports)
++            {
++                lock.Report(report, int64_t(refresh));
++            }
++            report = {};
++        }
++    }
++
++    double Slack(double part)
++    {
++        std::sort(slacks.begin(), slacks.end());
++        return slacks[size_t(part * double(slacks.size() - 1))];
++    }
++};
++} // namespace
++
++TEST_CASE("FramePhaseLock ends the drift between two clocks", "[streaming]")
++{
++    for (const double rate : {120.0, 90.0, 72.0})
++    {
++        for (const double offset : {-0.05, -0.02, 0.0, 0.02, 0.05})
++        {
++            CAPTURE(rate, offset);
++            Simulation s;
++            s.periodNs = 1.0e9 / rate;
++            s.displayPeriodNs = 1.0e9 / (rate + offset);
++            s.Restart();
++            s.Run(15);
++            CHECK(s.largestStepNs <= 0.0041 * s.periodNs);
++            s.Run(200);
++            s.Run(300);
++            CHECK(s.repeats == 0);
++            CHECK(s.Slack(0) > 1.7);
++            CHECK(s.Slack(1) < 2.6);
++            CHECK(s.lock.TakeStatus().rateErrorPpm == Catch::Approx(-offset / rate * 1.0e6).margin(30));
++        }
++    }
++}
++
++TEST_CASE("FramePhaseLock leaves room for jitter", "[streaming]")
++{
++    Simulation free;
++    free.corrects = false;
++    free.jitterNs = 1.0e6;
++    free.Run(15);
++    free.Run(300);
++
++    Simulation locked;
++    locked.jitterNs = 1.0e6;
++    locked.Run(15);
++    locked.Run(300);
++    CAPTURE(free.repeats, locked.repeats);
++    CHECK(locked.repeats * 5 < free.repeats);
++    CHECK(locked.Slack(0.05) > 1.3);
++}
++
++TEST_CASE("FramePhaseLock stands jumps of the encoding time", "[streaming]")
++{
++    Simulation s;
++    s.Run(60);
++    uint32_t locked = 0;
++    for (int i = 0; i < 10; ++i)
++    {
++        s.latencyNs = 21.4e6;
++        s.Run(5);
++        locked += s.repeats;
++        s.latencyNs = 25.0e6;
++        s.Run(5);
++        locked += s.repeats;
++    }
++    // One repeat may mark each jump, but no burst follows.
++    CHECK(locked <= 10);
++    CHECK(s.Slack(0.5) > 1.5);
++}
++
++TEST_CASE("FramePhaseLock follows a change of the display rate", "[streaming]")
++{
++    Simulation s;
++    s.Run(15);
++    s.displayPeriodNs = 1.0e9 / 72.01;
++    s.Run(1); // the grid still runs at 120 Hz
++    CHECK(s.lock.Correction(int64_t(s.refresh)).count() == 0);
++    s.periodNs = 1.0e9 / 72;
++    s.Restart();
++    s.Run(15);
++    s.Run(120);
++    CHECK(s.repeats == 0);
++}
++
++TEST_CASE("FramePhaseLock runs freely without reports and recovers", "[streaming]")
++{
++    Simulation s;
++    s.Run(15);
++    s.reports = false;
++    s.Run(3);
++    CHECK(s.lock.Correction(int64_t(s.refresh)).count() == 0);
++    CHECK_FALSE(s.lock.TakeStatus().locked);
++    s.reports = true;
++    s.Run(10);
++    s.Run(60);
++    CHECK(s.repeats == 0);
++    CHECK(s.lock.TakeStatus().locked);
++}
++
++TEST_CASE("FramePhaseLock ignores reports it cannot use", "[streaming]")
++{
++    oxrsys::FramePhaseLock lock;
++    DisplayTiming report;
++    report.sampleCount = 255;
++    report.displayPeriodNs = 8'333'333;
++    lock.Report(report, 1);
++    CHECK(lock.Correction(2).count() == 0);
++
++    lock.Restart(1'000, std::chrono::nanoseconds(8'333'333));
++    lock.Report(report, 2'000); // all frames are from before the restart
++    CHECK(lock.Correction(2'001).count() == 0);
++}
++
++TEST_CASE("DisplayTiming keeps its layout", "[protocol]")
++{
++    CHECK(sizeof(oxr::protocol::DisplayTimingSample) == 16);
++    CHECK(offsetof(DisplayTiming, displayPeriodNs) == 4);
++    CHECK(offsetof(DisplayTiming, samples) == 8);
++    // The runtime reads WiFi control messages into 512 bytes.
++    CHECK(oxr::protocol::DisplayTimingSize(oxr::protocol::DISPLAY_TIMING_MAX_SAMPLES) == 392);
++}
