@@ -1,3 +1,10 @@
+Problem: Comparing two values of a prediction or timing setting needs a reconnect.
+
+Why this fix: The settings of the patches before this one now take effect on reload, and the prediction changes
+smoothly so that the controller does not jump. Mostly for our app.
+
+More: README.md in the same folder, section "tuning-live". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
 index 84f483d..51e4d15 100644
 --- a/runtime/oxrsys-runtime.toml

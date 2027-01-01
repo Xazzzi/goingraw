@@ -1,3 +1,10 @@
+Problem: The timing lock of oxrsys-stream-timing.patch steers the wrong way when encoding times differ
+by more than half a frame period.
+
+Why this fix: Following the slack across periods removes the fault. A longer average would only hide it.
+
+More: README.md in the same folder, section "uneven-encoding". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/src/FramePhaseLock.h b/runtime/src/FramePhaseLock.h
 index 1757b80..cecb600 100644
 --- a/runtime/src/FramePhaseLock.h

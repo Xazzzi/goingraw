@@ -1,3 +1,11 @@
+Problem: (A) A pointer ray lags behind the controller, because only the grip pose is predicted. (B) The
+headset repeats frames when its display rate is not the one reported at connection.
+
+Why this fix: (A) Grip and aim are one rigid body, so both are predicted together from the measured velocity.
+(B) Tracking timestamps show the real display rate without a new message. A and B can be split.
+
+More: README.md in the same folder, section "quest-motion". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/src/StreamingServer.cpp b/runtime/src/StreamingServer.cpp
 index fa2c141..c761385 100644
 --- a/runtime/src/StreamingServer.cpp

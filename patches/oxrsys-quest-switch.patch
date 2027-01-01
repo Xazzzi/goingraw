@@ -1,3 +1,11 @@
+Problem: (A) An app that asks for a controller pose at the current time gets one predicted for the
+display time. (B) Statistics fill the terminal of the app.
+
+Why this fix: (A) The newest received pose is the real hand position, which physics needs. (B) Fewer log lines;
+OXRSYS_VERBOSE=1 brings them back. A and B can be split.
+
+More: README.md in the same folder, section "quest-switch". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
 index 62a637b..a8ee329 100644
 --- a/runtime/src/Config.cpp

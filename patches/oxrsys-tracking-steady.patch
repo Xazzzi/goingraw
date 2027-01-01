@@ -1,3 +1,10 @@
+Problem: With oxrsys-tracking-rate.patch, a pointer ray shakes and overshoots when the wrist turns.
+
+Why this fix: Wrists change direction faster than the prediction looks ahead, so turns are predicted without
+acceleration. A smoothing filter would add delay to every movement.
+
+More: README.md in the same folder, section "tracking-steady". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/oxrsys-runtime.toml b/runtime/oxrsys-runtime.toml
 index fc05c09..84f483d 100644
 --- a/runtime/oxrsys-runtime.toml

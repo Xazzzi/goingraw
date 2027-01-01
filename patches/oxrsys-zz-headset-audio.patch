@@ -1,3 +1,10 @@
+Problem: The sound of an app plays on the Mac, not on the headset.
+
+Why this fix: The app hands its sound to the runtime through a new extension. Capturing the system audio would need
+a permission and include other apps. Other designs exist; see the README.
+
+More: README.md in the same folder, section "zz-headset-audio". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/clients/android-vr/app/src/main/cpp/AudioPlayer.cpp b/clients/android-vr/app/src/main/cpp/AudioPlayer.cpp
 new file mode 100644
 index 0000000..27b18c5

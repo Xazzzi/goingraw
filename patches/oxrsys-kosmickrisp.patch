@@ -1,3 +1,11 @@
+Problem: An app that renders with the KosmicKrisp Vulkan driver cannot start: the runtime always asks
+for VK_EXT_metal_objects and VK_KHR_portability_subset, which that driver does not have.
+
+Why this fix: Ask only for extensions the device has, and share snapshot memory as an MTLHeap when
+VK_EXT_metal_objects is missing. This avoids a copy through the CPU on every frame.
+
+More: README.md in the same folder, section "kosmickrisp". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/src/EntryPoint.cpp b/runtime/src/EntryPoint.cpp
 index cc8b19a..32d4625 100644
 --- a/runtime/src/EntryPoint.cpp

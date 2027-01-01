@@ -1,3 +1,10 @@
+Problem: OpenXR does not say how often tracking has new data, so a sampling rate can only be guessed.
+
+Why this fix: The pose at one fixed moment changes only when new data has arrived, so asking for it repeatedly
+shows the real rate. A developer tool, off by default.
+
+More: README.md in the same folder, section "tracking-probe". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index a7bf8f1..d6a76cb 100644
 --- a/CMakeLists.txt

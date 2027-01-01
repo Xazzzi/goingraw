@@ -1,3 +1,11 @@
+Problem: The headset repeats and skips frames although both sides run at the same nominal rate, because
+the Mac clock and the headset display drift against each other.
+
+Why this fix: The headset reports how early each frame was, and the runtime changes its frame period by at most
+0.4 %. That keeps motion smooth. The lock is weak under load; see the README.
+
+More: README.md in the same folder, section "stream-timing". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index fdf7597..a7bf8f1 100644
 --- a/CMakeLists.txt

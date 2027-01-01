@@ -1,3 +1,11 @@
+Problem: Controllers follow the hand late, because the client sends one pose per display frame while a
+Quest 3 has about 480 new ones per second.
+
+Why this fix: Sending each pose when it is new gives the runtime fresher data and a better velocity. A fixed high
+rate would send the same data twice or send it late.
+
+More: README.md in the same folder, section "tracking-rate". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index d6a76cb..3ae9132 100644
 --- a/CMakeLists.txt

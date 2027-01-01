@@ -1,3 +1,11 @@
+Problem: (A) HEVC decoding on the headset takes a large part of the delay. (B) VideoToolbox has a
+low-latency mode that the runtime does not use.
+
+Why this fix: (A) Ask the decoder for low latency and its highest clock. (B) A setting, off by default because it
+halved the frame rate on an M4 Pro. A and B can be split; only A looks useful upstream.
+
+More: README.md in the same folder, section "zz-zerolatency". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp b/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp
 index fad3fb4..c4a74c5 100644
 --- a/clients/android-vr/app/src/main/cpp/VideoDecoder.cpp

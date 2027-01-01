@@ -1,3 +1,10 @@
+Problem: Controller poses are predicted twice, and the runtime cannot see the first prediction.
+
+Why this fix: A setting and a feature bit ask the client for poses at the current time, and each packet says how
+old they are. Runtime half of oxrsys-client-sample-time.patch.
+
+More: README.md in the same folder, section "quest-time". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/common/Protocol.h b/common/Protocol.h
 index 42b596c..dfe1bbf 100644
 --- a/common/Protocol.h

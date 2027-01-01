@@ -1,3 +1,9 @@
+Problem: The headset may run at another display rate than the user asked for, and nothing says so.
+
+Why this fix: One line after the rate has held for about 4 s avoids a false message while the panel switches.
+
+More: README.md in the same folder, section "stream-rate-notice". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 006acfc..fdf7597 100644
 --- a/CMakeLists.txt

@@ -1,3 +1,10 @@
+Problem: A prediction can only be judged against the true pose, and the log has only summaries.
+
+Why this fix: The headset corrects its poses for some milliseconds, so the client asks for each pose again later.
+A developer tool, off unless OXRSYS_INPUT_TRACE is set.
+
+More: README.md in the same folder, section "tracking-trace". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp b/clients/android-vr/app/src/main/cpp/TrackingSender.cpp
 index c54d732..d5b3c18 100644
 --- a/clients/android-vr/app/src/main/cpp/TrackingSender.cpp

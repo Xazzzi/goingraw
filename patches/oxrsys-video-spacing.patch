@@ -1,3 +1,11 @@
+Problem: The stream carries too many keyframes after a change of the frame rate, because the runtime and
+VideoToolbox each count frames with their own timer.
+
+Why this fix: One timer that uses frame timestamps stays right when the frame rate changes. Updating both
+timers would still leave two.
+
+More: README.md in the same folder, section "video-spacing". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index e1aa803..dbe0308 100644
 --- a/CMakeLists.txt

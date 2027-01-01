@@ -1,3 +1,11 @@
+Problem: An app that ships with its own runtime cannot bring its own settings, and typing errors in the
+settings file give no message.
+
+Why this fix: Two environment variables leave the user's installed OXRSys untouched. Pull request 112 adds the
+same OXRSYS_CONFIG_FILE variable; see the README.
+
+More: README.md in the same folder, section "settings-file". Base: OXRSys 1.3.0 (bacca67).
+
 diff --git a/runtime/src/Config.cpp b/runtime/src/Config.cpp
 index 3d32cf4..3e8df6b 100644
 --- a/runtime/src/Config.cpp
